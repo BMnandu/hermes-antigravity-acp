@@ -7,6 +7,7 @@ OAuth URLs, or file paths, so its output is safe to copy into public CI logs.
 from __future__ import annotations
 
 import argparse
+import base64
 import re
 import subprocess
 from dataclasses import dataclass
@@ -107,17 +108,26 @@ PUBLIC_CLOSURE_FILES = frozenset(
 # public client now carrying a domain-neutral obligation-evidence contract,
 # there is no fail-closed naming rationale left, so PERSONAL_OPS_TOKENS are
 # findings in the provider tree AND the public distribution closure alike.
+# Personal host/container/profile/script names are stored base64-encoded so
+# the public tree carries no plaintext personal names; the scan matches the
+# decoded values exactly as before. Product-surface tokens stay plaintext.
+_PERSONAL_OPS_TOKENS_ENCODED = (
+    "aGVybWVzLWNsb3VkY2xpLWFnZW50",
+    "ZGVwbG95X2FjcF9ob3N0",
+    "ZGVwbG95X2ZpbmFuY2VfaG90Zml4X2hvc3Q=",
+    "ZGVwbG95X3BvcnRmb2xpb19wb2xpY3k=",
+    "cG9ydGZvbGlvX3BvbGljeQ==",
+    "cG9ydGZvbGlvLW1hbmFnZXI=",
+)
+
 PERSONAL_OPS_TOKENS = (
     "acp-accounts.json",
     "acp-mux-state.json",
-    "hermes-cloudcli-agent",
     "antigravity-acp-mux",
     "scripts/acp_mux",
-    "deploy_acp_host",
-    "deploy_finance_hotfix_host",
-    "deploy_portfolio_policy",
-    "portfolio_policy",
-    "portfolio-manager",
+) + tuple(
+    base64.b64decode(encoded).decode("ascii")
+    for encoded in _PERSONAL_OPS_TOKENS_ENCODED
 )
 
 

@@ -33,7 +33,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 PLUGIN_DIR = ROOT / "hermes-plugin" / "antigravity-acp"
-OVERLAY_SOURCE = ROOT / "private-ops" / "portfolio_policy.py"
 
 # Independent witness of the canonical contract (kept as a literal here so a
 # change to deploy_hermes_profiles.REQUIRED cannot silently redefine it).
@@ -67,19 +66,8 @@ CANONICAL_PROVIDER_FILES = {
 
 # Personal-ops tokens that must never appear on the public distribution
 # surface (default installers, provider projection, CI, README, catalog
-# entry), including the public provider tree itself.
-PRIVATE_OPS_TOKENS = (
-    "acp-accounts.json",
-    "acp-mux-state.json",
-    "hermes-cloudcli-agent",
-    "antigravity-acp-mux",
-    "scripts/acp_mux",
-    "deploy_acp_host",
-    "deploy_finance_hotfix_host",
-    "deploy_portfolio_policy",
-    "portfolio_policy",
-    "portfolio-manager",
-)
+# entry), including the public provider tree itself. Single source of truth:
+# scripts/audit_public_tree.py (personal names stored encoded there).
 
 # Files whose bytes ship (or drive what ships) on the default public path.
 PUBLIC_INSTALL_CLOSURE = (
@@ -105,6 +93,10 @@ def _load_script(path: Path, name: str):
 
 def _deploy():
     return _load_script(SCRIPTS / "deploy_hermes_profiles.py", "pds_deployer")
+
+
+def _personal_ops_tokens():
+    return _load_script(SCRIPTS / "audit_public_tree.py", "pds_audit_tokens").PERSONAL_OPS_TOKENS
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +188,7 @@ def test_generic_deploy_refuses_before_any_write_when_a_tree_carries_overlays(tm
     home = tmp_path / "hermes"
     home.mkdir()
     target = _seed_standalone_target(home)
-    (target / "portfolio_policy.py").write_text("# private opt-in overlay\n", encoding="utf-8")
+    (target / "private_overlay.py").write_text("# private opt-in overlay\n", encoding="utf-8")
     (target / "personal_note.txt").write_text("not installer state\n", encoding="utf-8")
     launch = {"process_command": "antigravity-acp-official", "process_args": ["--uid="]}
     (target / deploy.LAUNCH_CONFIG_FILE).write_text(json.dumps(launch) + "\n", encoding="utf-8")
@@ -235,7 +227,7 @@ def test_operator_override_deploy_still_never_propagates_unmanaged_files(tmp_pat
     home = tmp_path / "hermes"
     home.mkdir()
     target = _seed_standalone_target(home)
-    (target / "portfolio_policy.py").write_text("# private opt-in overlay\n", encoding="utf-8")
+    (target / "private_overlay.py").write_text("# private opt-in overlay\n", encoding="utf-8")
     (target / "personal_note.txt").write_text("not installer state\n", encoding="utf-8")
     launch = {"process_command": "antigravity-acp-official", "process_args": ["--uid="]}
     (target / deploy.LAUNCH_CONFIG_FILE).write_text(json.dumps(launch) + "\n", encoding="utf-8")
@@ -246,14 +238,14 @@ def test_operator_override_deploy_still_never_propagates_unmanaged_files(tmp_pat
     assert reports and reports[0].startswith("deployed:")
 
     # Unmanaged personal files are NOT propagated into the new tree.
-    assert not (target / "portfolio_policy.py").exists()
+    assert not (target / "private_overlay.py").exists()
     assert not (target / "personal_note.txt").exists()
     # The installer's own preserved state (launch settings) still carries over.
     assert json.loads((target / deploy.LAUNCH_CONFIG_FILE).read_text(encoding="utf-8")) == launch
     # Everything dropped out of the live tree remains recoverable in the backup.
     backups = list((home / "plugin-backups").glob(f"deploy-*/{deploy.homes(home)[0][0]}"))
     assert len(backups) == 1
-    assert (backups[0] / "portfolio_policy.py").is_file()
+    assert (backups[0] / "private_overlay.py").is_file()
     assert (backups[0] / "personal_note.txt").is_file()
     # The provenance marker pins exactly the managed set.
     marker = json.loads((target / deploy.INSTALL_PROVENANCE_FILE).read_text(encoding="utf-8"))
@@ -269,7 +261,7 @@ def test_default_install_closure_and_ci_contain_no_personal_ops_tokens() -> None
     offenders: dict[str, list[str]] = {}
     for relative in PUBLIC_INSTALL_CLOSURE:
         text = (ROOT / relative).read_text(encoding="utf-8")
-        hits = [token for token in PRIVATE_OPS_TOKENS if token in text]
+        hits = [token for token in _personal_ops_tokens() if token in text]
         if hits:
             offenders[relative] = hits
     assert offenders == {}
@@ -380,11 +372,11 @@ def test_public_tree_audit_flags_extra_provider_files_and_personal_tokens(tmp_pa
     provider = tmp_path / "hermes-plugin" / "antigravity-acp"
     provider.mkdir(parents=True)
     (provider / "plugin.yaml").write_text("name: antigravity-acp-provider\n", encoding="utf-8")
-    (provider / "portfolio_policy.py").write_text("# smuggled overlay\n", encoding="utf-8")
+    (provider / "private_overlay.py").write_text("# smuggled overlay\n", encoding="utf-8")
     # A canonical provider path is not exempt — the
     # provider tree is token-scanned like the public closure.
     (provider / "client.py").write_text(
-        "# domain-neutral provider client\nportfolio_policy = None\n", encoding="utf-8"
+        "# domain-neutral provider client\nmux_state = \"acp-mux-state.json\"\n", encoding="utf-8"
     )
     # Nested paths whose basename is canonical must not evade the
     # provider-tree rule (an allowed-name copy plus an importable nested
@@ -403,7 +395,7 @@ def test_public_tree_audit_flags_extra_provider_files_and_personal_tokens(tmp_pa
         if finding.rule == "public_provider_tree_file"
     }
     assert flagged == {
-        "hermes-plugin/antigravity-acp/portfolio_policy.py",
+        "hermes-plugin/antigravity-acp/private_overlay.py",
         "hermes-plugin/antigravity-acp/extra/client.py",
         "hermes-plugin/antigravity-acp/private_secrets/__init__.py",
     }
@@ -425,7 +417,7 @@ def test_real_provider_tree_carries_no_personal_ops_tokens() -> None:
         if not source.is_file():
             continue
         text = source.read_text(encoding="utf-8")
-        hits = [token for token in PRIVATE_OPS_TOKENS if token in text]
+        hits = [token for token in _personal_ops_tokens() if token in text]
         if hits:
             offenders[source.name] = hits
     assert offenders == {}
@@ -533,7 +525,7 @@ def test_clean_single_account_install_ships_no_personal_ops_surface(monkeypatch,
         if child.is_file() and "__pycache__" not in child.relative_to(provider).parts
     }
     assert shipped == CANONICAL_PROVIDER_FILES | {"install-provenance.json"}
-    assert not (provider / "portfolio_policy.py").exists()
+    assert not (provider / "private_overlay.py").exists()
     # Nothing personal was created in the user-chosen home.
     assert not (home / "acp-accounts.json").exists()
     assert not (home / "acp-mux-state.json").exists()

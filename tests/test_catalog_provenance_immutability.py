@@ -617,7 +617,7 @@ def test_catalog_shaped_tree_with_private_overlay_copy_is_still_refused(tmp_path
     home = tmp_path / "hermes"
     home.mkdir()
     target = _catalog_shaped_tree(home)
-    (target / "portfolio_policy.py").write_bytes(b"# private overlay copy\n")
+    (target / "private_overlay.py").write_bytes(b"# private overlay copy\n")
     kind, reason = deploy.classify_provider_target(target)
     assert kind == "ambiguous"
     before = _snapshot(target)

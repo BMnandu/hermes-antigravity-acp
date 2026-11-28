@@ -126,7 +126,7 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
     home.mkdir()
     for path, content in sentinels.items():
         path.write_bytes(content)
-    non_target_home = home / "profiles" / "portfolio-manager"
+    non_target_home = home / "profiles" / "other-profile"
     non_target_home.mkdir(parents=True)
     non_target_config = non_target_home / "config.yaml"
     non_target_config.write_text("profile settings remain untouched\n", encoding="utf-8")
@@ -166,7 +166,7 @@ def test_clean_vanilla_install_and_provider_registration(monkeypatch, tmp_path, 
     plugin = home / "plugins" / "model-providers" / "antigravity-acp"
     assert (plugin / "plugin.yaml").is_file()
     assert (plugin / "hermes_compat.py").is_file()
-    assert not (plugin / "portfolio_policy.py").exists()
+    assert not (plugin / "private_overlay.py").exists()
     assert installer.provider_installer.verify(home) == []
 
     provider = _load_installed_provider(monkeypatch, plugin)
@@ -288,7 +288,7 @@ def test_generic_install_refuses_before_any_write_when_a_late_profile_carries_an
     zeta = home / "profiles" / "zeta" / "plugins" / "model-providers" / deployer.PROVIDER
     _seed_outdated_provider_tree(alpha, deployer)
     _seed_outdated_provider_tree(zeta, deployer)
-    overlay = zeta / "portfolio_policy.py"
+    overlay = zeta / "private_overlay.py"
     overlay.write_text("# live private opt-in overlay\n", encoding="utf-8")
     overlay_sha_before = hashlib.sha256(overlay.read_bytes()).hexdigest()
     alpha_before = _tree_snapshot(alpha)
@@ -321,7 +321,7 @@ def test_provider_upgrade_preserves_legacy_launch_config_and_pin(monkeypatch, tm
     deployer = _load_script(
         SCRIPTS / "deploy_hermes_profiles.py", "legacy_launch_config_upgrade_test"
     )
-    hermes_home = tmp_path / "profiles" / "portfolio-manager"
+    hermes_home = tmp_path / "profiles" / "other-profile"
     plugin = hermes_home / "plugins" / "model-providers" / "antigravity-acp"
     plugin.mkdir(parents=True)
     (plugin / "plugin.yaml").write_bytes((deployer.SOURCE / "plugin.yaml").read_bytes())
@@ -344,9 +344,9 @@ register_provider(antigravity_acp)
     pinned_server.write_bytes(b"legacy pinned server\n")
     pin_file = plugin / "par.txt"
     pin_file.write_text(str(pinned_server), encoding="utf-8")
-    legacy_policy = plugin / "portfolio_policy.py"
+    legacy_policy = plugin / "private_overlay.py"
     legacy_policy.write_bytes(
-        b"# portfolio overlay placeholder (public tree carries no private-ops asset)\n"
+        b"# private overlay placeholder (public tree carries no private-ops asset)\n"
     )
     expected_policy = legacy_policy.read_bytes()
 
@@ -373,7 +373,7 @@ register_provider(antigravity_acp)
     assert not legacy_policy.exists()
     backups = list((hermes_home / "plugin-backups").glob("deploy-*/default"))
     assert len(backups) == 1
-    assert (backups[0] / "portfolio_policy.py").read_bytes() == expected_policy
+    assert (backups[0] / "private_overlay.py").read_bytes() == expected_policy
     # Loading the upgraded tree under a neutral home works and resolves the
     # preserved pin/launch settings; the public tree simply has no policy.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "neutral-home"))
@@ -389,7 +389,7 @@ register_provider(antigravity_acp)
     # and whose home carries no obligation record) starts by explicit
     # operator choice instead of via public identity matching. The fail-closed
     # property itself lives in the obligation evidence — asserted in
-    # tests/test_portfolio_safety_hotfix.py.
+    # the private-ops obligation-evidence suite.
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     overridden = _load_installed_provider(monkeypatch, plugin)
     overridden.antigravity_acp_replay.create_client()
