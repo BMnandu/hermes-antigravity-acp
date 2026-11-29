@@ -11,6 +11,7 @@ import base64
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 
@@ -29,7 +30,63 @@ CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"[^&\s\"'<>]{16,}"
         ),
     ),
+    # Generic personal-identifier rules. Exact personal tokens above only
+    # catch names someone already knew to list; these catch the identifier
+    # SHAPES that leaked before anyone added them to a list (#64 embedded a
+    # desktop username home path in public docs, #104 hardcoded deployment
+    # homes, #122 leaked personal ops names through the scanner itself).
+    # The allowlist covers CI/product/placeholder names (safe direction:
+    # fewer false positives); known personal names stay in
+    # PERSONAL_OPS_TOKENS. Leading-dot components and mid-word slashes
+    # (prose like "candidate/home/runtime") are not usernames. acpcr94 is
+    # the CI-created clean-room probe account (ci.yml); its own home path
+    # legitimately appears in installed clean-room provider configs, which
+    # the hosted clean-room integrity scan feeds through these rules.
+    (
+        "personal_home_path",
+        re.compile(
+            r"(?<![A-Za-z0-9._-])/home/"
+            r"(?!(?i:runner|hermes|user|username|example|other|someone|victim|"
+            r"shared|vagrant|ubuntu|admin|dev|test|testing|ci|actions|acpuser|"
+            r"acpcr94)\b)"
+            r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
+        ),
+    ),
+    (
+        "personal_users_path",
+        re.compile(
+            r"(?<![A-Za-z0-9._-])/Users/"
+            r"(?!(?i:runner|user|username|example|shared|you|name)\b)"
+            r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
+        ),
+    ),
+    ("tailscale_hostname", re.compile(r"(?i)\.ts\.net\b")),
 )
+
+# Inline exception marker. A marker suppresses named rules on its own line
+# only and must carry a reason and an ISO expiry date; once the expiry has
+# passed the marker stops suppressing and the rule fires again. Format:
+#   audit-allow: <rule>[, <rule>] (reason: <text>; expires: YYYY-MM-DD)
+AUDIT_ALLOW_MARKER = re.compile(
+    r"audit-allow:\s*(?P<rules>[A-Za-z0-9_,\s]+?)\s*"
+    r"\(reason:\s*[^;()]+;\s*expires:\s*(?P<expires>\d{4}-\d{2}-\d{2})\)"
+)
+
+
+def _suppressed_rules(line: str, today: date | None = None) -> set[str]:
+    suppressed: set[str] = set()
+    for match in AUDIT_ALLOW_MARKER.finditer(line):
+        try:
+            expires = date.fromisoformat(match.group("expires"))
+        except ValueError:
+            continue
+        if expires < (today or date.today()):
+            continue
+        for rule in match.group("rules").split(","):
+            rule = rule.strip()
+            if rule:
+                suppressed.add(rule)
+    return suppressed
 
 SENSITIVE_NAMES = {
     ".env",
@@ -156,8 +213,22 @@ def sensitive_path(path: str | Path) -> str | None:
 
 
 def scan_text(text: str) -> list[str]:
-    """Return matching rule names only; matched bytes are intentionally omitted."""
-    return [name for name, pattern in CONTENT_RULES if pattern.search(text)]
+    """Return matching rule names only; matched bytes are intentionally omitted.
+
+    Scanning is line-local (every content rule matches within one line). A
+    line may carry an inline exception marker naming rules to suppress with
+    a reason and an ISO expiry date; expired or malformed markers suppress
+    nothing.
+    """
+    hits: set[str] = set()
+    for line in text.splitlines():
+        suppressed = _suppressed_rules(line)
+        for name, pattern in CONTENT_RULES:
+            if name in suppressed:
+                continue
+            if pattern.search(line):
+                hits.add(name)
+    return [name for name, _ in CONTENT_RULES if name in hits]
 
 
 def _repository_files(root: Path) -> list[Path]:
