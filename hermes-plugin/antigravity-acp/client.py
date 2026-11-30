@@ -5801,7 +5801,7 @@ class AntigravityACPClient:
                         # The official server does not persist a set_model /
                         # set_config_option choice with the session: a resume served
                         # by a fresh server process reports (and runs) the server
-                        # default, e.g. gemini-3.8-flash-high. Tool-call
+                        # default, e.g. gemini-4-hydrogen-high. Tool-call
                         # continuations always resume in a fresh process, so without
                         # re-selection every multi-step turn on a non-default model
                         # silently continued on the default. Re-apply the requested,

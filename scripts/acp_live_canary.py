@@ -1815,7 +1815,7 @@ def main() -> int:
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--cwd", required=True, help="absolute isolated worktree path")
     parser.add_argument("--mode", choices=("default", "raw-probe", "raw-allow"), required=True)
-    parser.add_argument("--model", default="gemini-3.8-flash-low")
+    parser.add_argument("--model", default="gemini-4-hydrogen-low")
     parser.add_argument(
         "--engine",
         choices=("replay", "parked"),
