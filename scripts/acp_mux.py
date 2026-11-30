@@ -371,6 +371,24 @@ _QUOTA_RE = re.compile(
     r"quota(?:\s+(?:exceeded|exhausted|depleted|reached|unavailable)))",
     re.IGNORECASE,
 )
+# glog/absl severity header observed on the official server's stderr:
+#   [IWEF]mmdd hh:mm:ss.uuuuuu threadid file:line] msg
+# An I-prefixed line is vendor INFO-severity diagnostics (plan dumps, billing
+# summaries, login hints) and is never a lane-failure signal, whatever words
+# its message happens to contain (issue #127: a plan dump containing "higher
+# rate limits" must not quarantine an account).  Such lines are still redacted
+# and forwarded to the mux's own stderr for diagnostics.  W/E/F-prefixed and
+# unprefixed lines still classify.  Keep this pattern in lockstep with
+# hermes-plugin/antigravity-acp/client.py and parked/_upstream.py
+# (tests/test_acp_stderr_severity_gate.py pins pattern and behavior equality).
+_GLOG_INFO_RE = re.compile(r"^I\d{4} \d{2}:\d{2}:\d{2}")
+
+
+def _is_glog_info_line(line: str) -> bool:
+    """True for lines that begin with the glog INFO severity header."""
+    return bool(_GLOG_INFO_RE.match(line))
+
+
 _AUTH_RE = re.compile(
     r"(?:\b401\b|\b403\b|unauthenticated|invalid[_ -]?grant|"
     r"authentication\s+(?:failed|failure|required)|authorization\s+(?:failed|failure)|"
@@ -3244,9 +3262,13 @@ def main(relay_guard: Any = None) -> int:
         assert upstream is not None
         for line in upstream.stderr or ():
             redacted = _redact(line.rstrip("\n"))
-            kind = classify_stderr(redacted)
-            if kind:
-                _mark_failure(bound_home, bound_label, kind, redacted)
+            # Issue #127: glog INFO diagnostics are forwarded and preserved
+            # but never mark a lane failure; only W/E/F-prefixed and
+            # unprefixed lines reach the failure classifier.
+            if not _is_glog_info_line(redacted):
+                kind = classify_stderr(redacted)
+                if kind:
+                    _mark_failure(bound_home, bound_label, kind, redacted)
             sys.stderr.write(redacted + "\n")
             sys.stderr.flush()
 

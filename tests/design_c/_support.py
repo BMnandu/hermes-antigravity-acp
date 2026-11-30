@@ -58,12 +58,16 @@ def events(log: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
-def make_conv(tmp_path: Path, script: list[Any], new_delay: float = 0, **kw: Any) -> tuple[Conversation, Path]:
+def make_conv(tmp_path: Path, script: list[Any], new_delay: float = 0,
+              behaviour_extra: dict[str, Any] | None = None, **kw: Any) -> tuple[Conversation, Path]:
     log = tmp_path / "agy.log"
-    behaviour = json.dumps({"script": script, "log": str(log), "new_delay": new_delay})
+    behaviour: dict[str, Any] = {"script": script, "log": str(log), "new_delay": new_delay}
+    if behaviour_extra:
+        behaviour.update(behaviour_extra)
+    behaviour_json = json.dumps(behaviour)
 
     def spawn(key: str, cwd: str) -> AcpConnection:
-        conn = AcpConnection(sys.executable, [FAKE_AGY, behaviour], cwd)
+        conn = AcpConnection(sys.executable, [FAKE_AGY, behaviour_json], cwd)
         conn.start()
         conn.initialize()
         return conn

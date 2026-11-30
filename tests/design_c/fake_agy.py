@@ -1,6 +1,7 @@
 """Fake agy ACP server for conversation/facade tests: really calls the parked MCP endpoint over HTTP.
 
-argv[1]: JSON behaviour {"script": [[step, ...] per prompt, ...], "log": path, "new_delay": seconds}
+argv[1]: JSON behaviour {"script": [[step, ...] per prompt, ...], "log": path, "new_delay": seconds,
+"startup_stderr": [line, ...] written to stderr before serving (issue #127 plan-dump shape)}
 steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the session's MCP server, wait for the answer
        {"text": str}                                 agent_message_chunk
        {"echo_last": true}                            agent_message_chunk with the last tool answer text
@@ -21,6 +22,9 @@ import urllib.request
 
 B = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
 LOG = B.get("log")
+for _info_line in B.get("startup_stderr", []):
+    sys.stderr.write(_info_line + "\n")
+sys.stderr.flush()
 lock = threading.Lock()
 state = {"sessions": {}, "n_prompt": 0, "inflight": None, "next_sid": 0, "client_pending": {}}
 
