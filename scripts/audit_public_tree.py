@@ -144,6 +144,8 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/session.py",
         # Turn-usage validity contract shared by BOTH engines (issue #87 drift).
         "parked/usage_contract.py",
+        # Durable per-session usage writer shared by BOTH engines (issue #124).
+        "parked/usage_store.py",
     }
 )
 PUBLIC_CLOSURE_FILES = frozenset(

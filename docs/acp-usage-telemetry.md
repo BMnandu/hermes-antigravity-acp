@@ -73,7 +73,9 @@ identity (the behavioral-verdict ladder that used to promote it is retired):
     `cache/antigravity-acp-sessions.json` (below).
   - Parked-MCP: the completion's `antigravity_usage_observations` attribute
     (latest occupancy reading plus frame token fields), explicitly
-    unverified; nothing is persisted to disk by the parked engine.
+    unverified, plus the same durable `usage_totals` (below) — since issue
+    #124 the parked engine writes through the store the Replay engine uses,
+    so switching engines no longer blinds per-session usage readers.
 - **Core `/usage` and downstream token statistics**: because
   `completion.usage` is `None`, Core's `record_response_usage` takes its
   usage-less path and records NO per-model usage rows for ACP turns; session
@@ -94,11 +96,17 @@ pre-existing attributes and state file above.
   adapter's own in-flight `session/prompt` window, this turn.
 - durable `usage_totals` in `cache/antigravity-acp-sessions.json`:
   per-Hermes-session sums keyed ONLY by the explicit Hermes session ID
-  (never guessed; absent ID → no entry). Schema
-  `antigravity-acp-usage-totals-v1` with `summed_tokens`, `by_model`,
-  `frames_observed`, timestamps, opaque native-session hash, and provenance
-  `acp.usage_update.delta_sum(main-agent-only, may under-report, semantics
-  unverified)`.
+  (never guessed; absent ID → no entry). Written by BOTH engines through the
+  single owner `parked/usage_store.py` (issue #124); engine attribution is
+  deliberately NOT split — one session's totals merge across engine
+  switches. Schema `antigravity-acp-usage-totals-v1` with `summed_tokens`,
+  `by_model`, `frames_observed`, timestamps, opaque native-session hash, and
+  provenance `acp.usage_update.delta_sum(main-agent-only, may under-report,
+  semantics unverified)`. `by_model` keys are the engine-recorded model
+  string (the session's effective model id when known, otherwise the
+  requested model or `antigravity-acp` — which may include a thinking-suffix
+  composite id when selected), except the reserved `__unattributed__` bucket
+  used when carrying forward legacy/pre-`by_model` mixed sums.
 
 Accumulation is gated on structural lifecycle only, each rejection naming
 itself in `usage_drop_counters`: whole-frame validity (`dropped_invalid`),
@@ -108,7 +116,29 @@ missing identities (`dropped_no_session_identity`, `dropped_no_native_session`).
 Frames are protocol-validated once in `parked/usage_contract.py`
 (`usage_update_valid`, `nonnegative_usage_number`) — the single owner shared by
 both engines; neither engine may re-bind these names (AST-enforced in
-`tests/test_usage_contract_single_owner.py`).
+`tests/test_usage_contract_single_owner.py`). The durable store itself
+(`parked/usage_store.py`: totals, counters, path, locks, atomic IO) is under
+the same single-owner gate since issue #124; the Replay registry
+(`conversation_state.py`) keeps its `add_usage_delta`/`note_usage_frame` API
+only as delegation.
+
+Window enforcement differs by engine shape (issue #124 decision): Replay
+observes window-external frames in its handler and counts them as
+`dropped_outside_prompt_turn`; the parked engine filters them at the session
+boundary (`parked/session.py`'s `prompt_active` gate) BEFORE the durable
+writer, so such frames neither sum nor count there. Neither engine may
+accumulate a window-external re-report; the counter difference is diagnostic
+only (pinned in `tests/design_c/test_c_usage_store.py`).
+
+### Read contract (downstream consumers)
+
+Readers (e.g. the `hermes-kanban-capacity` usage report) treat
+`usage_totals[<hermes_session_id>]` as observed server processing for that
+Hermes session across BOTH engines and any engine switch. `summed_tokens` is
+never billing, never context occupancy, and may under-report (zero-delta
+frames are omitted; subagent calls excluded). `usage_drop_counters` is
+additive fleet diagnostics, engine-merged. Entries are keyed by Hermes session
+id only; the native ACP session appears solely as its opaque hash.
 
 Known limits: the server omits zero-delta frames and excludes subagent calls,
 so sums may under-report; there is no input/output split; failover-replayed
@@ -164,6 +194,7 @@ their honest limits are recorded here so nobody re-conflates them.
 - Engine contract (both engines + stateless `llm_backend`):
   `tests/test_130_client_delta.py`, `tests/test_fake_acp_e2e.py` (incl. the
   S4-shaped e2e), `tests/design_c/test_c_usage_semantics.py`,
+  `tests/design_c/test_c_usage_store.py` (issue #124 durable writer),
   `tests/test_llm_backend_policy_e2e.py`, `tests/test_121_client_stabilization.py`.
   These prove: no `completion.usage` on ANY server-reported shape (plausible,
   inflated, S4, malformed), consumption telemetry survives with the honest

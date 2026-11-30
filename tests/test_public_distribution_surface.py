@@ -62,6 +62,8 @@ CANONICAL_PROVIDER_FILES = {
     "parked/session.py",
     # Turn-usage validity contract shared by BOTH engines (issue #87 drift).
     "parked/usage_contract.py",
+    # Durable per-session usage writer shared by BOTH engines (issue #124).
+    "parked/usage_store.py",
 }
 
 # Personal-ops tokens that must never appear on the public distribution
@@ -108,7 +110,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 23
+    assert len(deploy.REQUIRED) == 24
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"

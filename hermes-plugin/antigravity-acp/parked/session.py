@@ -3,8 +3,10 @@ tools disabled, model selection, prompt with stopReason mapping, cancel."""
 
 from __future__ import annotations
 
+import collections
 import logging
 import queue
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,9 +61,61 @@ class AcpSession:
         self.conn = conn
         self.session_id = session_id
         self.gate = gate
-        self.updates: queue.Queue[dict[str, Any]] = queue.Queue()  # session/update payloads
-        self.prompt_active = False
+        self.updates: queue.Queue[dict[str, Any]] = queue.Queue()  # non-usage session/update payloads
+        # Issue #124: usage_update frames are stamped with the active Hermes
+        # session binding at admission under this leaf lock (never popped/requeued
+        # through self.updates, never blocked on conversation lock or disk I/O).
+        self._usage_lock = threading.Lock()
+        self._prompt_active = False
+        self._usage_sealed = False
+        self._usage_hermes_id = ""
+        self._usage_model = ""
+        self._usage_step_seq = 0
+        self._pending_usage: collections.deque[tuple[dict[str, Any], str, str, str, int]] = collections.deque()
         self.effective_model = ""
+
+    @property
+    def prompt_active(self) -> bool:
+        with self._usage_lock:
+            return self._prompt_active
+
+    @prompt_active.setter
+    def prompt_active(self, active: bool) -> None:
+        with self._usage_lock:
+            self._prompt_active = bool(active)
+
+    def record_usage_update(self, update: dict[str, Any]) -> None:
+        with self._usage_lock:
+            if self._usage_sealed or not self._prompt_active:
+                return
+            self._pending_usage.append((
+                dict(update),
+                self._usage_hermes_id,
+                self._usage_model,
+                self.session_id,
+                self._usage_step_seq,
+            ))
+
+    def rebind_usage(
+        self, hermes_session_id: str, model: str
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+        with self._usage_lock:
+            drained = list(self._pending_usage)
+            self._pending_usage.clear()
+            self._usage_hermes_id = hermes_session_id
+            self._usage_model = model
+            self._usage_step_seq += 1
+            return self._usage_step_seq, drained
+
+    def drain_usage(
+        self, *, seal: bool = False
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+        with self._usage_lock:
+            if seal:
+                self._usage_sealed = True
+            drained = list(self._pending_usage)
+            self._pending_usage.clear()
+            return self._usage_step_seq, drained
 
     def prompt(self, blocks: str | list[dict[str, Any]], timeout: float | None = None) -> PromptResult:
         if isinstance(blocks, str):
@@ -135,7 +189,8 @@ def new_session(
 
     def on_update(update: dict[str, Any]) -> None:
         gate.observe_update(update)
-        if not session.prompt_active and update.get("sessionUpdate") == "usage_update":
+        if update.get("sessionUpdate") == "usage_update":
+            session.record_usage_update(update)
             return
         session.updates.put(update)
 

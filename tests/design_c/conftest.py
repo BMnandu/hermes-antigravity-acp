@@ -56,6 +56,20 @@ def connect(tmp_path):
         conn.close()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_acp_usage_store(tmp_path, monkeypatch):
+    """Issue #124: pin the durable usage store inside tmp_path.
+
+    The parked engine now persists usage_update deltas through
+    parked/usage_store.py; without this pin, design_c turns would append to a
+    real $HERMES_HOME/cache/antigravity-acp-sessions.json during tests.
+    """
+    monkeypatch.setenv(
+        "HERMES_ANTIGRAVITY_ACP_STATE_FILE",
+        str(tmp_path / "acp-design-c-state.json"),
+    )
+
+
 @pytest.fixture
 def planted_secrets(monkeypatch):
     names = ("DISCORD_BOT_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN")

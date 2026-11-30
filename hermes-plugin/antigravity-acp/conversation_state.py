@@ -6,62 +6,41 @@ The native Antigravity ACP session is a conversation resource, not a transport
 client resource, so its resume metadata must survive those rebuilds.
 
 The registry keeps a process-wide cache and a small 0600 JSON checkpoint. It
-stores ACP session/frontier metadata plus aggregate usage totals keyed by an
-explicit Hermes session ID. Usage totals contain no prompts, commands, paths,
-or raw native ACP session IDs; the native identifier is stored only as a hash.
-OAuth/access tokens and provider credentials are never persisted. A stale/moved
-ACP session is harmless: ``session/resume`` will fail and the caller performs
-one hardened full replay before replacing the checkpoint with the new session.
+stores ACP session/frontier metadata; the aggregate ``usage_totals`` and
+``usage_drop_counters`` blocks in the same file are owned by the shared
+``parked/usage_store.py`` module (issue #124) and this registry only carries
+them forward across state saves. Usage totals contain no prompts, commands,
+paths, or raw native ACP session IDs; the native identifier is stored only as
+a hash. OAuth/access tokens and provider credentials are never persisted. A
+stale/moved ACP session is harmless: ``session/resume`` will fail and the
+caller performs one hardened full replay before replacing the checkpoint with
+the new session.
 """
 
 from __future__ import annotations
 
-import contextlib
-import json
 import logging
 import math
 import os
-import tempfile
-import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-from .hermes_compat import get_hermes_home
+from .parked import usage_store as _usage_store
+from .parked.usage_store import (
+    STATE_VERSION as _STATE_VERSION,
+    cross_process_lock as _cross_process_lock,
+    read_payload as _shared_read_payload,
+    state_path as _state_path,
+    store_lock as _STORE_LOCK,
+    write_payload as _shared_write_payload,
+)
 
 logger = logging.getLogger(__name__)
 
-_STATE_VERSION = 1
 _DEFAULT_TTL_SECONDS = 24 * 60 * 60
 _DEFAULT_MAX_ENTRIES = 512
-_USAGE_TOTALS_SCHEMA = "antigravity-acp-usage-totals-v1"
-# Accumulation-semantics marker stamped on totals entries.  Issue #102
-# retired the behavioral verdict system that used to make the
-# ``per_model_call_consumption_delta`` claim earnable; the sums are now
-# honestly labeled as unverified server semantics everywhere (readers must
-# treat them as observed processing, never billing or occupancy).  A legacy
-# entry that later receives a delta keeps the key ABSENT: its stored sum
-# mixes pre-marker history.  Readers must treat a missing key as
-# "pre-marker, same v1 accumulation contract".
-_USAGE_TOTALS_SEMANTICS = "unverified_server_semantics"
-_USAGE_TOTALS_PROVENANCE = "acp.usage_update.delta_sum(main-agent-only, may under-report, semantics unverified)"
-_UNATTRIBUTED_MODEL = "__unattributed__"
-# Fleet diagnostics (historical reference): every usage_update frame carrying ``used`` is
-# counted once as frames_seen; a frame rejected before reaching add_usage_delta
-# increments exactly one reason counter. Silent drops are the failure mode this
-# exists to eliminate.
-_USAGE_FRAME_COUNTER_KEYS = (
-    "frames_seen",
-    "dropped_invalid",
-    "dropped_no_session_identity",
-    "dropped_no_native_session",
-    # Issue #6 lifecycle gates: each is an explicit, non-silent drop reason.
-    # (Issue #102 retired the verdict-gated ``dropped_semantics_unverified``
-    # and the gate-only ``dropped_inflated_turn_usage``.)
-    "dropped_outside_prompt_turn",
-    "dropped_zero",
-)
 
 
 @dataclass(frozen=True)
@@ -95,35 +74,6 @@ def _positive_int_env(name: str, default: int) -> int:
     return value if value > 0 else default
 
 
-def _state_path() -> Path:
-    if override := os.environ.get("HERMES_ANTIGRAVITY_ACP_STATE_FILE", "").strip():
-        return Path(override).expanduser()
-    return get_hermes_home() / "cache" / "antigravity-acp-sessions.json"
-
-
-@contextlib.contextmanager
-def _cross_process_lock(path: Path) -> Iterator[None]:
-    """Best-effort process lock; thread locking still applies on every platform."""
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+", encoding="utf-8")
-    try:
-        with contextlib.suppress(OSError):
-            os.chmod(lock_path, 0o600)
-        try:
-            import fcntl
-        except ImportError:  # pragma: no cover - Windows fallback
-            fcntl = None
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        if fcntl is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
-
-
 def _decode_state(raw: object) -> ACPConversationState | None:
     if not isinstance(raw, dict):
         return None
@@ -134,13 +84,22 @@ def _decode_state(raw: object) -> ACPConversationState | None:
         fingerprints_raw = raw.get("request_fingerprints") or []
         request_fingerprints = tuple(str(item) for item in fingerprints_raw)
         updated_at = float(raw.get("updated_at") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a stored int beyond float range (e.g. 10**400) or
+        # JSON Infinity into int(); a malformed record must not poison the
+        # whole registry decode.
         return None
-    if not session_id or not context_fingerprint or not response_fingerprint or not updated_at:
+    if (
+        not session_id
+        or not context_fingerprint
+        or not response_fingerprint
+        or not updated_at
+        or not math.isfinite(updated_at)
+    ):
         return None
     try:
         native_tokens = int(raw.get("native_tokens") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         native_tokens = 0
     denied_request_fingerprint = str(raw.get("denied_request_fingerprint") or "")
     effective_model = str(raw.get("effective_model") or "").strip()
@@ -157,10 +116,19 @@ def _decode_state(raw: object) -> ACPConversationState | None:
 
 
 class ConversationStateRegistry:
-    """Shared ACP state with atomic, bounded disk persistence."""
+    """Shared ACP state with atomic, bounded disk persistence.
+
+    Issue #124: the durable usage writer (``add_usage_delta``,
+    ``note_usage_frame``) and the store's path/lock/IO primitives live in the
+    shared ``parked/usage_store.py`` so BOTH engines write one contract.  The
+    methods below are delegation points kept as the registry API; the store's
+    module-level ``store_lock`` is also this registry's lock so state saves
+    and usage writes serialize in-process on every platform (flock alone does
+    not serialize threads where it is unavailable).
+    """
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock = _STORE_LOCK
         self._memory: dict[str, dict[str, ACPConversationState]] = {}
         self._loaded_paths: set[str] = set()
 
@@ -196,38 +164,7 @@ class ConversationStateRegistry:
 
     @staticmethod
     def _read_payload(path: Path) -> dict[str, Any]:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return {"version": _STATE_VERSION, "states": {}}
-        if not isinstance(payload, dict) or payload.get("version") != _STATE_VERSION:
-            return {"version": _STATE_VERSION, "states": {}}
-        raw_states = payload.get("states")
-        if not isinstance(raw_states, dict):
-            return {"version": _STATE_VERSION, "states": {}}
-        decoded: dict[str, Any] = {
-            "version": _STATE_VERSION,
-            # Keep the original states payload intact when changing usage totals.
-            "states": raw_states,
-        }
-        raw_totals = payload.get("usage_totals")
-        if isinstance(raw_totals, dict):
-            decoded["usage_totals"] = {
-                key: value
-                for key, value in raw_totals.items()
-                if isinstance(key, str) and isinstance(value, dict)
-            }
-        raw_counters = payload.get("usage_drop_counters")
-        if isinstance(raw_counters, dict):
-            decoded["usage_drop_counters"] = {
-                key: value
-                for key, value in raw_counters.items()
-                if isinstance(key, str)
-                and isinstance(value, int)
-                and not isinstance(value, bool)
-                and value >= 0
-            }
-        return decoded
+        return _shared_read_payload(path)
 
     @staticmethod
     def _read_file(path: Path) -> dict[str, ACPConversationState]:
@@ -242,31 +179,7 @@ class ConversationStateRegistry:
 
     @staticmethod
     def _write_payload(path: Path, payload: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, path)
-            with contextlib.suppress(OSError):
-                os.chmod(path, 0o600)
-            # Persist the rename itself where the filesystem supports directory fsync.
-            with contextlib.suppress(OSError):
-                dir_fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(dir_fd)
-                finally:
-                    os.close(dir_fd)
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                tmp_path.unlink()
+        _shared_write_payload(path, payload)
 
     @staticmethod
     def _write_file(
@@ -296,14 +209,6 @@ class ConversationStateRegistry:
             payload["usage_drop_counters"] = counters
         ConversationStateRegistry._write_payload(path, payload)
 
-    @staticmethod
-    def _valid_usage_number(value: Any) -> bool:
-        if isinstance(value, bool):
-            return False
-        if isinstance(value, int):
-            return value >= 0
-        return isinstance(value, float) and math.isfinite(value) and value >= 0
-
     def add_usage_delta(
         self,
         hermes_session_id: str,
@@ -312,144 +217,27 @@ class ConversationStateRegistry:
         used: int | float,
         native_session_id_hash: str,
     ) -> None:
-        """Atomically add one observed ACP usage delta for an explicit Hermes session."""
-        session_id = str(hermes_session_id or "").strip()
-        model_name = str(model or "").strip()
-        native_hash = str(native_session_id_hash or "").strip()
-        if (
-            not session_id
-            or not model_name
-            or not native_hash.startswith("sha256:")
-            or not self._valid_usage_number(used)
-        ):
-            return
+        """Atomically add one observed ACP usage delta for an explicit Hermes session.
 
-        path = _state_path()
-        with self._lock:
-            try:
-                with _cross_process_lock(path):
-                    payload = self._read_payload(path)
-                    raw_totals = payload.get("usage_totals")
-                    totals = raw_totals if isinstance(raw_totals, dict) else {}
-                    previous = totals.get(session_id)
-                    now = time.time()
-                    if (
-                        isinstance(previous, dict)
-                        and previous.get("schema") == _USAGE_TOTALS_SCHEMA
-                        and previous.get("hermes_session_id") == session_id
-                        and self._valid_usage_number(previous.get("summed_tokens"))
-                        and isinstance(previous.get("frames_observed"), int)
-                        and not isinstance(previous.get("frames_observed"), bool)
-                        and previous["frames_observed"] >= 0
-                        and self._valid_usage_number(previous.get("first_seen"))
-                    ):
-                        previous_sum = previous["summed_tokens"]
-                        summed_tokens = previous_sum + used
-                        frames_observed = previous["frames_observed"] + 1
-                        first_seen = previous["first_seen"]
-                        accumulated = True
-
-                        raw_by_model = previous.get("by_model")
-                        if isinstance(raw_by_model, dict) and all(
-                            isinstance(name, str)
-                            and name
-                            and self._valid_usage_number(tokens)
-                            for name, tokens in raw_by_model.items()
-                        ):
-                            by_model = dict(raw_by_model)
-                            attributed_tokens = sum(by_model.values())
-                            if attributed_tokens <= previous_sum:
-                                unattributed_tokens = previous_sum - attributed_tokens
-                                if unattributed_tokens:
-                                    by_model[_UNATTRIBUTED_MODEL] = (
-                                        by_model.get(_UNATTRIBUTED_MODEL, 0)
-                                        + unattributed_tokens
-                                    )
-                            else:
-                                by_model = {_UNATTRIBUTED_MODEL: previous_sum}
-                        elif (
-                            previous["frames_observed"] == 1
-                            and isinstance(previous.get("model"), str)
-                            and previous["model"].strip()
-                        ):
-                            # A legacy one-frame total is safely attributable;
-                            # older multi-frame scalar totals may already mix models.
-                            by_model = {previous["model"].strip(): previous_sum}
-                        elif previous_sum:
-                            by_model = {_UNATTRIBUTED_MODEL: previous_sum}
-                        else:
-                            by_model = {}
-                    else:
-                        summed_tokens = used
-                        frames_observed = 1
-                        first_seen = now
-                        by_model = {}
-                        accumulated = False
-
-                    if not self._valid_usage_number(summed_tokens):
-                        return
-                    by_model[model_name] = by_model.get(model_name, 0) + used
-                    aggregate_model = (
-                        model_name if set(by_model) == {model_name} else None
-                    )
-                    totals[session_id] = {
-                        "schema": _USAGE_TOTALS_SCHEMA,
-                        "hermes_session_id": session_id,
-                        "model": aggregate_model,
-                        "summed_tokens": summed_tokens,
-                        "by_model": by_model,
-                        "frames_observed": frames_observed,
-                        "first_seen": first_seen,
-                        "last_seen": now,
-                        "native_session_id_hash": native_hash,
-                        "provenance": _USAGE_TOTALS_PROVENANCE,
-                    }
-                    # Issue #33 R2: stamp the semantics marker only when the
-                    # whole accumulated total is produced under this contract
-                    # (fresh entry, or an entry already carrying it).  A mixed
-                    # legacy+verified aggregate keeps the key absent so it
-                    # never claims the verified classification.
-                    if not accumulated or "semantics" in (previous or {}):
-                        totals[session_id]["semantics"] = _USAGE_TOTALS_SEMANTICS
-                    payload["usage_totals"] = totals
-                    self._write_payload(path, payload)
-            except OSError as exc:
-                logger.warning(
-                    "Antigravity ACP usage totals checkpoint write failed; "
-                    "response continues without the latest usage total: %s",
-                    exc,
-                )
+        Delegation to the single-owner writer in ``parked/usage_store.py``
+        (issue #124); kept as the registry API for the Replay engine's
+        ``_capture_usage_delta`` and existing callers.
+        """
+        _usage_store.add_usage_delta(
+            hermes_session_id,
+            model=model,
+            used=used,
+            native_session_id_hash=native_session_id_hash,
+        )
 
     def note_usage_frame(self, key: str) -> None:
-        """Persist one usage_update frame decision for fleet diagnostics (historical reference).
+        """Persist one usage_update frame decision for fleet diagnostics.
 
-        Counters live additively beside ``usage_totals`` in the same store; a
-        counter write failure never breaks the response path.
+        Delegation to the single-owner writer in ``parked/usage_store.py``
+        (issue #124).  Counters live additively beside ``usage_totals`` in the
+        same store; a counter write failure never breaks the response path.
         """
-        if key not in _USAGE_FRAME_COUNTER_KEYS:
-            return
-        path = _state_path()
-        with self._lock:
-            try:
-                with _cross_process_lock(path):
-                    payload = self._read_payload(path)
-                    counters = payload.get("usage_drop_counters")
-                    counters = dict(counters) if isinstance(counters, dict) else {}
-                    current = counters.get(key)
-                    counted = (
-                        current
-                        if isinstance(current, int) and not isinstance(current, bool) and current >= 0
-                        else 0
-                    )
-                    counters[key] = counted + 1
-                    payload["usage_drop_counters"] = counters
-                    self._write_payload(path, payload)
-            except OSError as exc:
-                logger.warning(
-                    "Antigravity ACP usage frame counters checkpoint write failed; "
-                    "response continues without the diagnostic counter: %s",
-                    exc,
-                )
+        _usage_store.note_usage_frame(key)
 
     def _ensure_loaded(self, path: Path, path_key: str) -> dict[str, ACPConversationState]:
         states = self._memory.setdefault(path_key, {})

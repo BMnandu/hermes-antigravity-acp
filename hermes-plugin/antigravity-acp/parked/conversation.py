@@ -20,12 +20,14 @@ Rule (plan component 4): a cancelled session is never prompted again; the next r
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import queue
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -34,8 +36,10 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, TypeGuard
 
+from ._hermes_seam import get_runtime_session_env
 from .acp_connection import AcpConnection, AcpError
 from .usage_contract import usage_update_valid
+from .usage_store import record_in_turn_usage_delta
 from .matcher import (
     TurnView,
     IMAGE_PART_TYPES,
@@ -615,6 +619,73 @@ def tool_answer(content: Any, seen_sys: set[str] | None = None) -> tuple[str, li
     return dedupe_system_messages(_text(content), seen_sys), images(content)
 
 
+_DEFAULT_GET_RUNTIME_SESSION_ENV = get_runtime_session_env
+
+
+def _gateway_session_context_available() -> bool:
+    """True when ``gateway.session_context`` is loaded or importable."""
+    sentinel = object()
+    loaded = sys.modules.get("gateway.session_context", sentinel)
+    if loaded is not sentinel:
+        return loaded is not None
+    try:
+        return importlib.util.find_spec("gateway.session_context") is not None
+    except Exception:
+        return "gateway" in sys.modules and sys.modules["gateway"] is not None
+
+
+def _capture_hermes_session_id() -> str:
+    """Capture the CURRENT request thread's explicit Hermes session id (fail-closed).
+
+    Called on the request thread at turn start (issue #124). When a live
+    ``gateway.session_context`` runtime is available, any lookup failure returns
+    ``""`` rather than falling back to process-global ``os.environ`` (which may
+    hold another conversation's stale ID); frames then drop as
+    ``dropped_no_session_identity``. Genuine standalone runtimes without
+    ``gateway.session_context`` retain the seam's explicit env fallback (while
+    still failing closed for delegated children).
+    """
+    if get_runtime_session_env is not _DEFAULT_GET_RUNTIME_SESSION_ENV:
+        try:
+            session_id, _session_key = get_runtime_session_env()
+        except Exception:
+            return ""
+        return str(session_id or "").strip()
+
+    try:
+        import gateway.session_context as sc
+    except ImportError:
+        if _gateway_session_context_available():
+            return ""
+        try:
+            session_id, _session_key = get_runtime_session_env()
+        except Exception:
+            return ""
+        return str(session_id or "").strip()
+    except Exception:
+        return ""
+
+    try:
+        bound_fn = getattr(sc, "bound_session_env", None)
+        if callable(bound_fn):
+            return str(bound_fn("HERMES_SESSION_ID") or "").strip()
+        bound_value_fn = getattr(sc, "_bound_session_value", None)
+        unset = getattr(sc, "_UNSET", None)
+        if callable(bound_value_fn) and unset is not None:
+            val = bound_value_fn("HERMES_SESSION_ID")
+            return "" if val is unset else str(val or "").strip()
+        session_id_var = getattr(sc, "_SESSION_ID", None)
+        if session_id_var is not None and unset is not None and callable(getattr(session_id_var, "get", None)):
+            val = session_id_var.get()
+            return "" if val is unset else str(val or "").strip()
+        get_fn = getattr(sc, "get_session_env", None)
+        if callable(get_fn):
+            return str(get_fn("HERMES_SESSION_ID", "") or "").strip()
+        return ""
+    except Exception:
+        return ""
+
+
 def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
     msgs = [m for m in messages if isinstance(m, dict)]
     return TurnView(consumed=len(msgs), prefix_fp=fingerprint(msgs), live=True, seen=tuple(project(m) for m in msgs))
@@ -652,6 +723,12 @@ class Conversation:
         self.prompt_thread: threading.Thread | None = None
         self.tools_fp = ""
         self.model = ""
+        # Issue #124: the explicit Hermes session id and requested model captured
+        # on the request thread at turn start. usage_update frames are attributed
+        # ONLY through this binding (the connection reader thread has no Hermes
+        # session context); an empty binding fails closed as dropped_no_session_identity.
+        self._turn_session_id = ""
+        self._turn_model = ""
         self.view = TurnView()
         self.handed: list[ParkedCall] = []
         self.guard: set[tuple[str, str]] = set()
@@ -689,8 +766,14 @@ class Conversation:
         token = token or threading.Event()
         if token.is_set():
             raise CancelledByUser("request cancelled")
+        # Issue #124: capture the durable-usage binding on THIS request thread at
+        # turn start; frames are attributed through it, never through whatever
+        # context the connection reader thread happens to hold.
+        req_session_id = _capture_hermes_session_id()
+        req_model = str(model or "").strip()
         tools_fp = json.dumps(mcp_tools(tools), sort_keys=True)
         need_open = False
+        pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             decision = classify(messages, self.view, tools)
             why = ""
@@ -719,6 +802,18 @@ class Conversation:
             self.owner_token = token
             if decision.kind == "resume_held":
                 gen = self.gen
+                # Atomically rebind usage attribution and snapshot pre-rebind frames
+                # under session._usage_lock so reader admission and handoff never
+                # misattribute or reorder session.updates chunks (issue #124).
+                prev = self.session
+                if prev is not None:
+                    _, pending_usage = self._rebind_session_usage(
+                        prev,
+                        req_session_id,
+                        getattr(prev, "effective_model", None) or req_model or "antigravity-acp",
+                    )
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
                 if self.server is not None:
                     self.server.clear_completed(preserve_parked=True)
                 for call in self.handed:
@@ -729,16 +824,29 @@ class Conversation:
                 self.occupancy, self.frame_usage = None, None
             elif decision.kind == "continue":
                 gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
+                if self.session is not None:
+                    _, pending_usage = self._rebind_session_usage(
+                        self.session,
+                        req_session_id,
+                        getattr(self.session, "effective_model", None) or req_model or "antigravity-acp",
+                    )
                 self.nudged = False
                 self.guard, self.guard_refusals = set(), 0
                 self.view = _inflight_view(messages)
                 self._start_prompt(gen, render_delta(decision.delta, self.images, self._seen_sys_msgs))
             else:  # supersede / replay
-                self._retire("superseded" if decision.kind == "supersede" else "replay")
+                pending_usage = self._retire("superseded" if decision.kind == "supersede" else "replay")
                 gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
                 self.nudged = False
                 self.view = _inflight_view(messages)  # live while opening: a concurrent /btw is a guest (F2)
                 need_open = True
+        # Durable usage writes run OUTSIDE self.lock (never file I/O under the
+        # conversation lock; the lock contract forbids blocking cancel on I/O).
+        self._flush_usage(pending_usage)
         return {"gen": gen, "need_open": need_open, "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
@@ -780,9 +888,11 @@ class Conversation:
             raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
         error = done.get("error")
         if error is not None:
+            retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
             with self.lock:
                 if self.gen == gen:
-                    self._retire("open-failed")  # not live any more: reapable, no phantom guest window
+                    retired_usage = self._retire("open-failed")  # not live any more: reapable, no phantom guest window
+            self._flush_usage(retired_usage)
             if isinstance(error, ProviderError):
                 raise error
             raise ProviderError(f"could not open an Antigravity session: {type(error).__name__}: {error}") from None
@@ -801,10 +911,13 @@ class Conversation:
         if token is not None:
             token.set()
         conn, cwd, owns_cwd, prompt_thread = None, None, False, None
+        retired_session: AcpSession | None = None
+        retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             if token is None or self.owner_token is token:
                 prompt_thread = self.prompt_thread
-                self._retire("cancelled")
+                retired_session = self.session
+                retired_usage = self._retire("cancelled")
                 self.closed = True
                 conn, self.conn = self.conn, None
                 cwd, owns_cwd = self.cwd, self._owns_cwd
@@ -814,18 +927,27 @@ class Conversation:
                     prompt_thread.join(timeout=0.5)
                 conn.close()
         finally:
+            if retired_session is not None:
+                _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
+                retired_usage.extend(post_close_usage)
+            self._flush_usage(retired_usage)
             if owns_cwd and cwd is not None:
                 shutil.rmtree(cwd, ignore_errors=True)
 
     def close(self) -> None:
         with self.lock:
             self.closed = True
-            self._retire("close")
+            retired_session = self.session
+            retired_usage = self._retire("close")
             conn, self.conn = self.conn, None
         try:
             if conn is not None:
                 conn.close()
         finally:
+            if retired_session is not None:
+                _, post_close_usage = self._drain_session_usage(retired_session, seal=True)
+                retired_usage.extend(post_close_usage)
+            self._flush_usage(retired_usage)
             if self._owns_cwd:
                 shutil.rmtree(self.cwd, ignore_errors=True)
 
@@ -874,6 +996,11 @@ class Conversation:
                     "superseded by a newer request")
             else:
                 self.server, self.session = server, session
+                self._rebind_session_usage(
+                    session,
+                    self._turn_session_id,
+                    getattr(session, "effective_model", None) or self._turn_model or "antigravity-acp",
+                )
                 self.tools_fp, self.model = tools_fp, f"{model or ''}|{thinking or ''}"
                 self.guard, self.guard_refusals = trailing_tool_round(messages), 0
                 self.view = _inflight_view(messages)
@@ -897,16 +1024,6 @@ class Conversation:
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage = None, None
         self.last_activity = time.monotonic()
-        leftover: list[dict[str, Any]] = []
-        while True:
-            try:
-                stale = session.updates.get_nowait()
-            except queue.Empty:
-                break
-            if stale.get("sessionUpdate") != "usage_update":
-                leftover.append(stale)
-        for item in leftover:
-            session.updates.put(item)
 
         def worker() -> None:
             try:
@@ -917,7 +1034,7 @@ class Conversation:
         self.prompt_thread = threading.Thread(target=worker, name=f"acp-prompt-{gen}", daemon=True)
         self.prompt_thread.start()
 
-    def _retire(self, reason: str) -> None:
+    def _retire(self, reason: str) -> list[tuple[dict[str, Any], str, str, str, int]]:
         """Retire the current session without blocking (lock held). Always starts a new generation."""
         session, server, thread = self.session, self.server, self.prompt_thread
         self.session, self.server, self.prompt_thread = None, None, None
@@ -927,7 +1044,8 @@ class Conversation:
         self.guard, self.guard_refusals = set(), 0
         self.view = replace(self.view, live=False, handed_out=(), retired=True)
         if session is None:
-            return
+            return []
+        _, retired_usage = self._drain_session_usage(session)
         logger.info("acp-mcp: retiring session (%s)", reason)
         if server is not None:
             server.retire()
@@ -943,8 +1061,11 @@ class Conversation:
                 server.release_parked(reason, drop_connection=True)
                 server.close()
             session.close()
+            _, straggler_usage = self._drain_session_usage(session, seal=True)
+            self._flush_usage(straggler_usage)
 
         threading.Thread(target=release, name="acp-retire", daemon=True).start()
+        return retired_usage
 
     # ---- callbacks (connection reader / MCP HTTP threads) -----------------------------------------------------
 
@@ -962,11 +1083,74 @@ class Conversation:
         self.events.put((gen, "call", call))
 
     def _on_deadline(self, gen: int, call: ParkedCall) -> None:  # before agy sees the isError (M4 order)
+        retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             if gen == self.gen:
-                self._retire("deadline")
+                retired_usage = self._retire("deadline")
+        self._flush_usage(retired_usage)
 
     # ---- waiting ---------------------------------------------------------------------------------------------
+
+    def _observe_usage_frame(self, u: dict[str, Any]) -> None:
+        # Frames feed the OCCUPANCY and telemetry channels only; since issue #102
+        # nothing feeds ``completion.usage`` (Core's occupancy anchor stays None).
+        if usage_update_valid(u):
+            occ: dict[str, int | float] = dict(self.occupancy or {})
+            for key in ("used", "size"):
+                if key in u:
+                    val = u[key]
+                    occ[key] = (
+                        int(val)
+                        if isinstance(val, int) or float(val).is_integer()
+                        else val
+                    )
+            if occ:
+                self.occupancy = occ
+        fu: dict[str, int] = dict(self.frame_usage or {})
+        for src_k, dst_k in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
+                             ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
+            val = u.get(src_k)
+            if _nonnegative_int(val):
+                fu[dst_k] = int(val)
+        if fu:
+            self.frame_usage = fu
+
+    @staticmethod
+    def _rebind_session_usage(
+        session: Any, hermes_session_id: str, model: str
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+        rebind: Any = getattr(session, "rebind_usage", None)
+        if callable(rebind):
+            return rebind(hermes_session_id, model)
+        return (0, [])
+
+    @staticmethod
+    def _drain_session_usage(
+        session: Any, *, seal: bool = False
+    ) -> tuple[int, list[tuple[dict[str, Any], str, str, str, int]]]:
+        drain: Any = getattr(session, "drain_usage", None)
+        if callable(drain):
+            if seal:
+                try:
+                    result: Any = drain(seal=True)
+                    return result
+                except TypeError:
+                    pass
+            result_unsealed: Any = drain()
+            return result_unsealed
+        return (0, [])
+
+    @staticmethod
+    def _flush_usage(entries: list[tuple[dict[str, Any], str, str, str, int]]) -> None:
+        # Must run OUTSIDE self.lock and outside any connection/session lock.
+        for frame, bound_session_id, bound_model, native_session_id, _step_seq in entries:
+            if "used" in frame:
+                record_in_turn_usage_delta(
+                    frame,
+                    hermes_session_id=bound_session_id,
+                    model=bound_model,
+                    native_session_id=native_session_id,
+                )
 
     def _drain_updates(self, gen: int) -> None:
         with self.lock:
@@ -977,7 +1161,7 @@ class Conversation:
             try:
                 u = session.updates.get_nowait()
             except queue.Empty:
-                return
+                break
             self.last_activity = time.monotonic()
             kind = u.get("sessionUpdate")
             content = u.get("content") or {}
@@ -985,29 +1169,13 @@ class Conversation:
                 self.text.append(str(content.get("text") or ""))
             elif kind == "agent_thought_chunk" and content.get("type", "text") == "text":
                 self.reasoning.append(str(content.get("text") or ""))
-            elif kind == "usage_update":
-                # Frames feed the OCCUPANCY and telemetry channels only; since issue #102
-                # nothing feeds ``completion.usage`` (Core's occupancy anchor stays None).
-                if usage_update_valid(u):
-                    occ: dict[str, int | float] = dict(self.occupancy or {})
-                    for key in ("used", "size"):
-                        if key in u:
-                            val = u[key]
-                            occ[key] = (
-                                int(val)
-                                if isinstance(val, int) or float(val).is_integer()
-                                else val
-                            )
-                    if occ:
-                        self.occupancy = occ
-                fu: dict[str, int] = dict(self.frame_usage or {})
-                for src_k, dst_k in (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens"),
-                                     ("input_tokens", "input_tokens"), ("output_tokens", "output_tokens")):
-                    val = u.get(src_k)
-                    if _nonnegative_int(val):
-                        fu[dst_k] = int(val)
-                if fu:
-                    self.frame_usage = fu
+        current_step_seq, usage_entries = self._drain_session_usage(session)
+        if usage_entries:
+            self.last_activity = time.monotonic()
+            for frame, _sid, _model, _nid, step_seq in usage_entries:
+                if step_seq == current_step_seq:
+                    self._observe_usage_frame(frame)
+            self._flush_usage(usage_entries)
 
     def _usage_observation(self) -> dict[str, Any] | None:
         """Latest ``usage_update`` frame readings as ONE explicitly-unverified observation channel.
@@ -1026,10 +1194,11 @@ class Conversation:
 
     def _fail(self, gen: int, reason: str, exc: ProviderError, *, drop_conn: bool = False) -> ProviderError:
         prompt_thread = None
+        retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             if self.gen == gen:
                 prompt_thread = self.prompt_thread
-                self._retire(reason)
+                retired_usage = self._retire(reason)
             conn = None
             if drop_conn or (self.conn is not None and self.conn.exited):
                 conn, self.conn = self.conn, None
@@ -1037,6 +1206,7 @@ class Conversation:
             if prompt_thread is not None and prompt_thread is not threading.current_thread() and not conn.exited:
                 prompt_thread.join(timeout=0.5)
             conn.close()  # a fresh child next time (clears a sticky rate-limit flag, a dead process)
+        self._flush_usage(retired_usage)
         return exc
 
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
@@ -1092,15 +1262,17 @@ class Conversation:
                 if not calls:
                     continue
                 self._drain_updates(gen)
+                retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
                 with self.lock:
                     if self.gen != gen or token.is_set():
                         continue  # retired/cancelled meanwhile: the loop top raises
                     self.handed = calls
                     self.view = view_after(messages, handed_out=tuple(c.id for c in calls), live=True)
                     if self.stateless:
-                        self._retire("stateless-handout")  # children continue through replay (component 9)
+                        retired_usage = self._retire("stateless-handout")  # children continue through replay (component 9)
                     elif self.terminal_tools and all(c.name in self.terminal_tools for c in calls):
-                        self._retire("terminal-handout")  # caller ends on this tool (e.g. SubagentHandback)
+                        retired_usage = self._retire("terminal-handout")  # caller ends on this tool (e.g. SubagentHandback)
+                self._flush_usage(retired_usage)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": calls,
                         "finish_reason": "tool_calls", "usage": None,
                         "usage_observation": self._usage_observation()}
@@ -1132,10 +1304,12 @@ class Conversation:
                         "usage_observation": self._usage_observation()}
             if kind == "guard-loop":
                 self._drain_updates(gen)
+                retired_usage = []
                 with self.lock:
                     if self.gen == gen:
-                        self._retire("guard-loop")
+                        retired_usage = self._retire("guard-loop")
                     self.view = replace(view_after(messages), retired=True)
+                self._flush_usage(retired_usage)
                 return {"text": GUARD_LOOP_TEXT, "reasoning": "", "tool_calls": [], "finish_reason": "stop",
                         "usage": None,
                         "usage_observation": self._usage_observation()}

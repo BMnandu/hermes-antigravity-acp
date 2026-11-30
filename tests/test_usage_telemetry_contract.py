@@ -620,3 +620,118 @@ def test_context_occupancy_requires_active_turn_and_valid_numbers(monkeypatch, t
         client._capture_context_occupancy(update, stats)
     assert "context_occupancy" not in stats
 
+
+def test_parked_and_replay_frames_land_in_one_schema(monkeypatch, tmp_path) -> None:
+    """Issue #124: both engines' REAL paths merge into ONE schema per session.
+
+    Drives Replay's ``_capture_usage_delta`` (distinct native session ID) AND a
+    real Parked ``Conversation`` against ``fake_agy.py`` (capturing session ID
+    via its real binding path and filtering window-external post-prompt frames)
+    for the SAME Hermes session and model into the SAME store file.
+    """
+    import os
+
+    client, _ = _load_client_module(monkeypatch, tmp_path)
+    parked_conn_mod = importlib.import_module(str(client.__package__) + ".parked.acp_connection")
+    parked_conv_mod = importlib.import_module(str(client.__package__) + ".parked.conversation")
+    state_path = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+
+    # 1) Replay path
+    monkeypatch.setattr(
+        client, "get_runtime_session_env", lambda: ("parity-session", ""),
+    )
+    client._capture_usage_delta(
+        {"sessionUpdate": "usage_update", "used": 400, "size": 1048576},
+        {
+            "native_session_id": "native-parity-replay",
+            "model": "parity-model",
+            client._PROMPT_TURN_ACTIVE_KEY: True,
+        },
+    )
+
+    # 2) Real Parked Conversation path against fake_agy.py (distinct native id "s1")
+    fake_agy = str(ROOT / "tests" / "design_c" / "fake_agy.py")
+    monkeypatch.setattr(
+        parked_conv_mod, "get_runtime_session_env", lambda: ("parity-session", ""),
+    )
+    blob = json.dumps({
+        "log": str(tmp_path / "agy-parity.log"),
+        "script": [[
+            {"usage": {"used": 100, "size": 1048576}},
+            {"text": "ok"},
+            {"post_prompt_usage": {"used": 9999, "size": 1048576}},
+        ]],
+    })
+
+    def spawn(key: str, cwd: str):
+        conn = parked_conn_mod.AcpConnection(sys.executable, [fake_agy, blob], cwd)
+        conn.start()
+        conn.initialize()
+        return conn
+
+    conv = parked_conv_mod.Conversation("parity-key", spawn, cwd=str(tmp_path))
+    try:
+        res = conv.run([{"role": "user", "content": "q"}], [], "parity-model")
+        assert res["text"] == "ok"
+    finally:
+        conv.close()
+
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert set(payload["usage_totals"]) == {"parity-session"}
+    entry = payload["usage_totals"]["parity-session"]
+    assert entry["schema"] == "antigravity-acp-usage-totals-v1"
+    assert entry["summed_tokens"] == 500
+    assert entry["by_model"] == {"parity-model": 500}
+    assert entry["frames_observed"] == 2
+    assert entry["semantics"] == "unverified_server_semantics"
+    assert entry["provenance"] == (
+        "acp.usage_update.delta_sum(main-agent-only, may under-report, "
+        "semantics unverified)"
+    )
+    assert entry["native_session_id_hash"].startswith("sha256:")
+    assert "native-parity-replay" not in json.dumps(payload)
+    assert payload["usage_drop_counters"]["frames_seen"] == 2
+
+
+def test_registry_decode_rejects_malformed_records_without_poisoning_valid_ones(
+    monkeypatch, tmp_path
+) -> None:
+    """Adversarial-review P2-4: OverflowError from hostile stored records
+    (updated_at=10**400, native_tokens=Infinity) escaped _decode_state and
+    aborted registry.get() for every Replay caller; a non-finite updated_at
+    would also live forever. Malformed records are rejected individually."""
+    import os
+    import time
+
+    client, _ = _load_client_module(monkeypatch, tmp_path)
+    state_path = Path(os.environ["HERMES_ANTIGRAVITY_ACP_STATE_FILE"])
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+
+    def record(session_id: str, updated_at: object, native_tokens: object) -> dict:
+        return {
+            "session_id": session_id,
+            "context_fingerprint": "context-fingerprint",
+            "response_fingerprint": "response-fingerprint",
+            "updated_at": updated_at,
+            "native_tokens": native_tokens,
+        }
+
+    state_path.write_text(json.dumps({
+        "version": 1,
+        "states": {
+            "bad-updated": record("s1", 10 ** 400, 1),
+            "bad-infinity": record("s1b", float("inf"), 1),
+            "bad-tokens": record("s2", now, float("inf")),
+            "good": record("s3", now, 5),
+        },
+    }), encoding="utf-8")
+
+    registry = client.conversation_registry
+    assert registry.get("bad-updated") is None
+    assert registry.get("bad-infinity") is None
+    tolerant = registry.get("bad-tokens")
+    assert tolerant is not None and tolerant.native_tokens == 0
+    good = registry.get("good")
+    assert good is not None and good.session_id == "s3"
+

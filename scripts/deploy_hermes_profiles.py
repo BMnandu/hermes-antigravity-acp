@@ -97,6 +97,9 @@ REQUIRED = (
     "parked/session.py",
     # Turn-usage validity contract shared by BOTH engines (issue #87 drift).
     "parked/usage_contract.py",
+    # Durable per-session usage totals + drop counters shared by BOTH engines
+    # (issue #124: the parked engine had no durable usage writer).
+    "parked/usage_store.py",
 )
 # Provider-tree byte sets this installer verifiably shipped before the
 # provenance marker existed (sha256 of each managed file at that release).
