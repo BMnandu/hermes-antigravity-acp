@@ -76,11 +76,14 @@ from .bridge import (
     extract_tool_calls_from_text,
     render_tool_bridge_sections,
 )
-# Turn-usage validity contract: ONE owner for both engines.  Since issue
-# #102 this module never populates completion.usage; the contract owns frame
-# validity and the local token estimator (docs/acp-usage-telemetry.md).
+# Turn-usage validity contract: ONE owner for both engines.  completion.usage
+# carries only the contract-built adapter-local estimate; server-reported
+# readings never enter it.  The contract owns frame validity, the local token
+# estimator, and the usage builder (docs/acp-usage-telemetry.md).
 from .parked.usage_contract import (
     estimate_tokens,
+    estimated_completion_usage,
+    image_estimate_tokens,
     nonnegative_usage_number,
     usage_update_valid,
 )
@@ -495,6 +498,19 @@ class _AcpEarlyExitError(RuntimeError):
     def __init__(self, message: str, *, acp_retry_class: str | None = None) -> None:
         super().__init__(message)
         self.acp_retry_class = acp_retry_class
+
+
+class _ResumeIdentityMismatchError(RuntimeError):
+    """session/resume reported a DIFFERENT session id (round-4 review P1).
+
+    Raised ONLY by the local pre-prompt identity check in ``_session`` —
+    never derived from server error text — so the bounded rebuild machinery
+    may classify it as a resume miss with no risk of replaying after native
+    side effects: the rejected attempt never reached session/prompt.
+    ``_resume_session_missing`` deliberately does NOT match free text for
+    this condition, so an unrelated server error naming this phrase can
+    never arm an unsafe full replay.
+    """
 
 
 class _AcpCancelledError(RuntimeError):
@@ -4237,9 +4253,16 @@ class AntigravityACPClient:
                     unresolved_denied_request=denied_request,
                 )
                 delta_tokens = estimate_tokens(delta_prompt)
+                # Price the delta's media too (round-2 review P2): the ledger
+                # charges it, so a projection that omits it lets an
+                # image-heavy delta slip past the rotation threshold and hit
+                # the native limit.  Images only: video blocks are extracted
+                # later (temp-file side effects) and stay a documented
+                # approximation in the projection.
                 projected = (
                     prior_state.native_tokens
                     + delta_tokens
+                    + image_estimate_tokens(len(_image_blocks_for_messages(delta)))
                     + estimate_tokens(full_prompt_text)
                     // 20  # slack for response growth
                 )
@@ -4338,6 +4361,15 @@ class AntigravityACPClient:
             timeout_seconds = _effective_timeout(timeout)
             started = time.monotonic()
             session_result: dict[str, Any] = {}
+            # The occupancy ledger's anchor: the prompt that ESTABLISHED the
+            # surviving session (fresh create or rebuild), written by
+            # _run_prompt_traced directly into this one holder.  It is NOT a
+            # session_result dict key: every correction/extraction path swaps
+            # session_result dicts, and anchors lost across a swap silently
+            # under-priced the survivor (round-4/round-5 review P2s).  Empty
+            # means no fresh attempt established a session this request (pure
+            # continuation), and the ledger falls back to full_prompt_text.
+            sent_anchor: list[str] = []
             response_text, reasoning = self._run_prompt(
                 prompt_text,
                 timeout_seconds=timeout_seconds,
@@ -4350,6 +4382,7 @@ class AntigravityACPClient:
                 image_blocks=image_blocks,
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=requested_thinking_level,
+                sent_anchor=sent_anchor,
             )
             tool_calls: list[Any] = []
             cleaned_text = ""
@@ -4357,6 +4390,15 @@ class AntigravityACPClient:
             # primary path spends at most _MAX_MALFORMED_TOOL_CALL_CORRECTIONS;
             # all later correction paths share the remaining allowance.
             malformed_budget = [_MAX_MALFORMED_TOOL_CALL_CORRECTIONS]
+            # Discarded same-session correction attempts stay in the FINAL
+            # native session: their generated output and the appended
+            # correction instruction occupy context even though only the
+            # final attempt is surfaced (round-2 review P2).  Accumulate them
+            # for the occupancy ledger.  Charges belonging to an ABANDONED
+            # session are reset: the read-evidence/scratch loops reset on
+            # session_rebuilt, and the duplicate no-progress loop resets at
+            # every fresh replay (round-3 review P2).
+            dropped_output_est = [0]
             tool_calls, cleaned_text, session_result, reasoning, malformed_corrections_used = (
                 self._extract_with_malformed_recovery(
                     response_text,
@@ -4371,6 +4413,8 @@ class AntigravityACPClient:
                     timeout_seconds=timeout_seconds,
                     started=started,
                     reasoning=reasoning,
+                    dropped_output_acc=dropped_output_est,
+                    sent_anchor=sent_anchor,
                 )
             )
             if malformed_corrections_used and not tool_calls:
@@ -4406,6 +4450,11 @@ class AntigravityACPClient:
                     remaining = timeout_seconds - (time.monotonic() - started)
                     if remaining <= 0:
                         break
+                    # Every duplicate-correction attempt replays into a FRESH
+                    # session; the previous attempt's session (and any output
+                    # discarded inside it) is abandoned and must not be
+                    # charged to the survivor (round-3 review P2).
+                    dropped_output_est[0] = 0
                     corrected_prompt = (
                         f"{correction_base}\n\n{_DUPLICATE_NO_PROGRESS_CORRECTION} "
                         f"Blocked tool: {blocked_name}. Correction attempt {correction_index + 1}."
@@ -4422,6 +4471,7 @@ class AntigravityACPClient:
                         image_blocks=replay_image_blocks,
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
                     tool_calls, cleaned_text, correction_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
@@ -4437,6 +4487,8 @@ class AntigravityACPClient:
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
+                            dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if not _repeats_latest_unchanged_call(request_messages, tool_calls):
@@ -4452,6 +4504,10 @@ class AntigravityACPClient:
                         f"after {_MAX_DUPLICATE_NO_PROGRESS_CORRECTIONS} correction attempts; refusing to execute it again."
                     )
     
+            # Discarded same-session correction attempts are charged to
+            # dropped_output_est (initialized above, before the primary
+            # extraction).
+
             # The auditable review-evidence gate models an interactive Hermes
             # code-review workflow; opted-in llm_backend requests skip it
             # entirely (no correction turns, no refusal).  Default agent mode
@@ -4474,6 +4530,16 @@ class AntigravityACPClient:
                         f"{full_prompt_text}\n\nPrevious ungrounded review output (not accepted):\n{cleaned_text}"
                         f"\n\n{_READ_EVIDENCE_CORRECTION}"
                     )
+                    dropped_output_est[0] += (
+                        estimate_tokens(cleaned_text)
+                        + estimate_tokens(reasoning or "")
+                        + estimate_tokens(_READ_EVIDENCE_CORRECTION)
+                        + sum(
+                            estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
+                            + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
+                            for c in (tool_calls or [])
+                        )
+                    )
                     correction_result: dict[str, Any] = {}
                     logger.warning(
                         "Antigravity ACP review response lacked required source-read evidence; "
@@ -4490,7 +4556,13 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
+                    if correction_result.get("session_rebuilt"):
+                        # The rebuild abandoned the session that held every
+                        # previously discarded output; those charges are
+                        # stale for the surviving session (round-3 review P2).
+                        dropped_output_est[0] = 0
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4505,6 +4577,8 @@ class AntigravityACPClient:
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
+                            dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if _pending_read_tool_call(tool_calls) or _native_completed_read_evidence(
@@ -4554,6 +4628,16 @@ class AntigravityACPClient:
                         f"{full_prompt_text}\n\nPrevious final answer (not accepted):\n{cleaned_text}"
                         f"\n\n{correction_prompt}"
                     )
+                    dropped_output_est[0] += (
+                        estimate_tokens(cleaned_text)
+                        + estimate_tokens(reasoning or "")
+                        + estimate_tokens(correction_prompt)
+                        + sum(
+                            estimate_tokens(str(getattr(getattr(c, "function", None), "name", "") or ""))
+                            + estimate_tokens(str(getattr(getattr(c, "function", None), "arguments", "") or ""))
+                            for c in (tool_calls or [])
+                        )
+                    )
                     prior_session_id = str(session_result.get("session_id") or "").strip()
                     correction_result: dict[str, Any] = {}
                     logger.warning(
@@ -4572,7 +4656,13 @@ class AntigravityACPClient:
                         image_blocks=(),
                         replay_image_blocks=replay_image_blocks,
                         thinking_level=requested_thinking_level,
+                        sent_anchor=sent_anchor,
                     )
+                    if correction_result.get("session_rebuilt"):
+                        # The rebuild abandoned the session that held every
+                        # previously discarded output; those charges are
+                        # stale for the surviving session (round-3 review P2).
+                        dropped_output_est[0] = 0
                     tool_calls, cleaned_text, session_result, reasoning, _used = (
                         self._extract_with_malformed_recovery(
                             response_text,
@@ -4587,6 +4677,8 @@ class AntigravityACPClient:
                             timeout_seconds=timeout_seconds,
                             started=started,
                             reasoning=reasoning,
+                            dropped_output_acc=dropped_output_est,
+                            sent_anchor=sent_anchor,
                         )
                     )
                     if tool_calls:
@@ -4637,12 +4729,54 @@ class AntigravityACPClient:
     
             session_id = str(session_result.get("session_id") or "").strip()
             resumed = bool(session_result.get("resumed"))
-            if affinity_key and session_id and resumed:
-                native_tokens = prior_native_tokens + estimate_tokens(prompt_text)
-            else:
-                native_tokens = estimate_tokens(full_prompt_text)
+            # One occupancy ledger (review round 1, P1): the SAME number feeds
+            # the registry (rotation) and completion.usage (Core anchor).
+            # prior_native_tokens ALREADY includes this turn's delta estimate;
+            # adding prompt_text again double-charged every continuation and
+            # inflated the anchor toward premature compaction.  A resumed flag
+            # reported by a later correction attempt must not anchor on the
+            # zero prior of a fresh-replay decision; the full replay text is
+            # the honest lower bound for a session this request established.
+            # Continuity is proven by SESSION IDENTITY, not intent: a
+            # failover mid-request creates a NEW session (full replay), and a
+            # later same-session correction resuming THAT session must not
+            # reuse the old session's prior_native_tokens (round-2 review P1).
+            session_continuity = bool(
+                affinity_key
+                and session_id
+                and resumed
+                and resume_session_id
+                and prior_state is not None
+                and session_id == str(prior_state.session_id or "")
+            )
+            occupancy_est = (
+                prior_native_tokens
+                if session_continuity
+                else estimate_tokens(
+                    sent_anchor[0] if sent_anchor else full_prompt_text
+                )
+            )
+            occupancy_est += image_estimate_tokens(
+                len(image_blocks)
+                if (session_continuity and delta_messages is not None)
+                else len(replay_image_blocks)
+            )
+            usage_reasoning_est = estimate_tokens(reasoning or "")
+            usage_output_est = (
+                estimate_tokens(cleaned_text)
+                + usage_reasoning_est
+                + dropped_output_est[0]
+                + sum(
+                    estimate_tokens(str(getattr(getattr(call, "function", None), "name", "") or ""))
+                    + estimate_tokens(str(getattr(getattr(call, "function", None), "arguments", "") or ""))
+                    for call in (tool_calls or [])
+                )
+            )
+            # The native session keeps the FULL generated output (text,
+            # reasoning, tool arguments), not just the surfaced text: charging
+            # only cleaned_text under-counted every later resume.
             native_tokens = min(
-                native_tokens + estimate_tokens(cleaned_text),
+                occupancy_est + usage_output_est,
                 _native_token_limit(model),
             )
             if affinity_key and session_id:
@@ -4675,12 +4809,12 @@ class AntigravityACPClient:
                 )
                 conversation_registry.put(affinity_key, state)
 
-            # Issue #102: no server-reported usage is forwarded to
+            # Issue #102: no SERVER-REPORTED usage is forwarded to
             # completion.usage at all (see the completion build below).  The
             # growth/window gates that used to police the prompt-result
-            # breakdown here were retired with the contract that pinned
-            # completion.usage to None; Core's local-estimate fallback
-            # governs compression (docs/acp-usage-telemetry.md).
+            # breakdown here were retired with the contract; the channel now
+            # carries only this adapter's own CJK-aware text estimate
+            # (docs/acp-usage-telemetry.md).
 
             native_reasoning_details = _native_tool_reasoning_details(native_activity)
             message = SimpleNamespace(
@@ -4692,6 +4826,12 @@ class AntigravityACPClient:
                 reasoning_content=reasoning or None,
                 reasoning_details=native_reasoning_details or None,
             )
+            # Adapter-local usage estimate (usage_contract rule 1): the honest
+            # occupancy anchor is what THIS adapter pushed into the native
+            # session (the occupancy ledger above), never the server's
+            # per-turn consumption sum.  The prompt result's breakdown
+            # (cachedReadTokens hop-sums) stays excluded exactly as #102 pinned.
+            usage_prompt_est = occupancy_est
             completion = SimpleNamespace(
                 antigravity_native_activity=native_activity,
                 antigravity_tool_bridge=tool_bridge_activity,
@@ -4708,14 +4848,9 @@ class AntigravityACPClient:
                         finish_reason="tool_calls" if tool_calls else "stop",
                     )
                 ],
-                # Issue #102: completion.usage is ALWAYS None.  The prompt
-                # result's per-turn usage breakdown is a consumption sum over
-                # the server's internal model calls (cachedReadTokens
-                # hop-sums), never a verified single-request occupancy
-                # reading; forwarding it seeded Core's usage anchor and fired
-                # premature compactions (production S1-S4).  None lets Hermes'
-                # own estimate stand (docs/acp-usage-telemetry.md).
-                usage=None,
+                usage=estimated_completion_usage(
+                    usage_prompt_est, usage_output_est, usage_reasoning_est
+                ),
                 model=session_result.get("effective_model") or model or "antigravity-acp",
             )
             result = completion_to_stream_chunks(completion) if stream else completion
@@ -5288,22 +5423,32 @@ class AntigravityACPClient:
                 session = request("session/resume", resume_params) or {}
                 session = dict(session)
                 reported_session_id = str(session.get("sessionId") or "").strip()
-                if (
-                    strict_same_session
-                    and reported_session_id
-                    and reported_session_id != resume_session_id
-                ):
-                    # P1 round 3: a resume response naming a different session
-                    # must never reach session/prompt. A response that legally
-                    # omits sessionId (the shape the official server returns
-                    # and the repo's fake servers emit) is not a mismatch; it
-                    # is accepted via the pinned id below.
-                    raise RuntimeError(
-                        "Antigravity ACP strict same-session recovery refused: "
-                        f"session/resume reported session "
-                        f"{reported_session_id[:12]!r} instead of the pinned "
-                        f"{resume_session_id[:12]!r}; refusing to send "
-                        "session/prompt to an unconfirmed session."
+                if reported_session_id and reported_session_id != resume_session_id:
+                    # A resume response naming a DIFFERENT session must never
+                    # reach session/prompt: the delta would be sent into a
+                    # context this adapter never occupied (round-3 review P1).
+                    # A response that legally omits sessionId (the shape the
+                    # official server returns and the repo's fake servers
+                    # emit) is not a mismatch; it is accepted via the pinned
+                    # id below.
+                    if strict_same_session:
+                        raise RuntimeError(
+                            "Antigravity ACP strict same-session recovery refused: "
+                            f"session/resume reported session "
+                            f"{reported_session_id[:12]!r} instead of the pinned "
+                            f"{resume_session_id[:12]!r}; refusing to send "
+                            "session/prompt to an unconfirmed session."
+                        )
+                    # Ordinary resume: raise the dedicated local-only error so
+                    # the bounded transport machinery rebuilds with ONE full
+                    # replay into a fresh session instead of continuing in an
+                    # unconfirmed one.  A dedicated class (not free text) so
+                    # no server error can ever arm this replay.
+                    raise _ResumeIdentityMismatchError(
+                        "Antigravity ACP resume refused: session/resume reported "
+                        f"session {reported_session_id[:12]!r} instead of the "
+                        f"requested {resume_session_id[:12]!r}; the requested "
+                        "session is unavailable (resume identity mismatch)."
                     )
                 session.setdefault("sessionId", resume_session_id)
                 session["_hermes_resumed"] = True
@@ -5408,6 +5553,8 @@ class AntigravityACPClient:
         timeout_seconds: float,
         started: float,
         reasoning: str = "",
+        dropped_output_acc: list[int] | None = None,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[list[Any], str, dict[str, Any], str, int]:
         """Extract advertised tool calls, correcting malformed envelopes in-session.
 
@@ -5493,6 +5640,15 @@ class AntigravityACPClient:
                     f"{full_prompt_text}\n\nPrevious malformed model output (not executed):\n{response_text}"
                     f"\n\n{_MALFORMED_TOOL_CALL_CORRECTION}"
                 )
+                if dropped_output_acc is not None:
+                    # strict_same_session regeneration: the malformed
+                    # envelope and the correction instruction stay in the
+                    # session that survives this request (round-2 review P2).
+                    dropped_output_acc[0] += (
+                        estimate_tokens(response_text)
+                        + estimate_tokens(reasoning or "")
+                        + estimate_tokens(_MALFORMED_TOOL_CALL_CORRECTION)
+                    )
                 correction_result: dict[str, Any] = {}
                 logger.warning(
                     "Antigravity ACP emitted malformed tool-call JSON%s; requesting in-session "
@@ -5513,7 +5669,11 @@ class AntigravityACPClient:
                     replay_image_blocks=replay_image_blocks,
                     thinking_level=thinking_level,
                     strict_same_session=True,
+                    sent_anchor=sent_anchor,
                 )
+                # The ledger anchor lives in the request-wide sent_anchor
+                # holder, not in these dicts, so this dict swap cannot lose
+                # it (round-5 review P2 class, killed architecturally).
                 current_session_result = correction_result
                 continue
             if corrections:
@@ -5543,6 +5703,7 @@ class AntigravityACPClient:
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
         strict_same_session: bool = False,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
         """Run a prompt with native resume, resume-miss replay, and bounded failover.
 
@@ -5572,6 +5733,7 @@ class AntigravityACPClient:
                 replay_image_blocks=replay_image_blocks,
                 thinking_level=thinking_level,
                 strict_same_session=strict_same_session,
+                sent_anchor=sent_anchor,
             )
         finally:
             self._end_trace_request(trace_token)
@@ -5591,6 +5753,7 @@ class AntigravityACPClient:
         replay_image_blocks: tuple[dict[str, str], ...] = (),
         thinking_level: str | None = None,
         strict_same_session: bool = False,
+        sent_anchor: list[str] | None = None,
     ) -> tuple[str, str]:
         deadline = time.monotonic() + timeout_seconds
         replay_text = full_prompt_text or prompt_text
@@ -5611,6 +5774,7 @@ class AntigravityACPClient:
             if remaining <= 0:
                 raise TimeoutError("Timed out before Antigravity ACP prompt could complete.")
             attempt_activity: dict[str, Any] = {}
+            attempt_established_session = not next_resume
             try:
                 outcome = self._run_prompt_once(
                     next_text,
@@ -5665,7 +5829,14 @@ class AntigravityACPClient:
                         "for malformed tool-call correction; refusing to replay the "
                         "prompt outside the original session."
                     ) from exc
-                if next_resume and not resume_miss_replayed and _resume_session_missing(exc):
+                if (
+                    next_resume
+                    and not resume_miss_replayed
+                    and (
+                        isinstance(exc, _ResumeIdentityMismatchError)
+                        or _resume_session_missing(exc)
+                    )
+                ):
                     logger.info(
                         "Antigravity ACP session %s is unavailable; rebuilding with one full replay.",
                         next_resume[:12],
@@ -5740,6 +5911,23 @@ class AntigravityACPClient:
                         f"instead of the pinned session {next_resume[:12]!r}; refusing "
                         "to trust a response from an unconfirmed session."
                     )
+            if session_result is not None and (
+                resume_miss_replayed or failovers
+            ):
+                # session_rebuilt tells correction loops that every charge
+                # accumulated before this call belonged to an abandoned
+                # session.
+                session_result["session_rebuilt"] = True
+            if attempt_established_session and sent_anchor is not None:
+                # The occupancy ledger must price the session that SURVIVED.
+                # sent_anchor holds the prompt that ESTABLISHED the surviving
+                # session (fresh create or rebuild) — never a later in-session
+                # correction delta, which would collapse the anchor onto the
+                # instruction text (round-4 review P2).  It is a request-wide
+                # holder owned by the completion path, not a session_result
+                # dict key: correction and extraction paths swap those dicts,
+                # and a dict-borne anchor was lost twice (round-4/round-5).
+                sent_anchor[:] = [next_text]
             return outcome
 
     def _run_prompt_once(

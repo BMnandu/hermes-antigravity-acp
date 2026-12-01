@@ -1,26 +1,83 @@
 # Truthful ACP usage telemetry contract
 
-## The contract (issue #102)
+## The contract (issue #102, revised by the estimated-usage channel)
 
-`completion.usage` is **always `None`** in both engines (Replay and
-Parked-MCP). Hermes Core treats `completion.usage.prompt_tokens` as the
-authoritative single-request context occupancy: `normalize_usage` reconstructs
+`completion.usage` carries **only the adapter-local token estimate** in both
+engines (Replay and Parked-MCP): a CJK-aware count of the text this adapter
+itself pushed into, and received back from, the native session — built by the
+single owner `parked/usage_contract.py::estimated_completion_usage`. **No
+server-reported reading ever enters the channel.** Hermes Core treats
+`completion.usage.prompt_tokens` as the authoritative single-request context
+occupancy: `normalize_usage` reconstructs
 `prompt_tokens = input + cache_read + cache_write`, the value seeds the usage
 anchor (`agent/usage_anchor.py`), and the anchored figure is never deferred by
 the preflight-compaction gate (`agent/turn_context.py::_preflight_request_tokens`).
 The ACP `session/prompt` result `usage` is a per-turn **consumption sum** over
 the server's internal model calls — `cachedReadTokens` accumulates each hop's
 cached prefix — and is never a verified single-request occupancy reading. No
-field on the current ACP surface is one. Pinning `completion.usage=None` routes
-Core to its designed local-estimate fallback (`estimate_request_tokens_rough`),
-and normal context compaction keeps working off the adapter's transcript.
+field on the current ACP surface is one, so none may seed the channel.
+
+The estimate is honest about what it is: an adapter-observed lower bound at
+transcript scale, deliberately missing the cache buckets (absence is honest; a
+zero would be a claim). Because the adapter pushes the priced transcript
+itself, its estimate anchors Core at the scale of the text actually sent —
+never at the server's inflated hop-sum. The same reading flows through Core's
+sanctioned accounting path (`record_response_usage` → session usage rows), so
+downstream token statistics see ACP turns as ordinary measured rows instead of
+a usage-less blind spot.
+
+Provenance is machine-checkable, not just asserted: the builder stamps
+`estimated=True` on the object it returns, and the live canary fails any judged
+turn whose surfaced usage lacks the marker (`usage_provenance_unmarked`) — a
+transformed or halved server sum can pass value-equality checks but never the
+marker. The prompt side is one occupancy ledger shared with the rotation
+checkpoint: a resumed turn charges the prior registry occupancy plus the
+continuation delta exactly once, a fresh replay (including one whose later
+correction attempt resumes) anchors on the full replay text, image blocks are
+priced at Core's live per-image cost (`agent.image_token_cost`, not base64
+text length) because a valid anchor makes Core skip its own image-aware rough
+estimate, and the registry retains the FULL generated output (text, reasoning,
+tool names and arguments), not just the surfaced answer. Two deliberate
+divergences: the rotation checkpoint saturates at the native token limit while
+the surfaced estimate does not (above the cap saturation forces the next
+rotation and the anchor keeps the honest scale), and video blocks ride the
+flat per-image price as a documented approximation.
+
+Known interaction (accepted limitation): Core's `normalize_usage` reads only
+the numeric buckets, so the `estimated` marker does NOT survive into Core's
+accounting — `calibrate_from_usage` and the usage anchor see the estimate as
+if it were a measured reading. Pricing images at the table's current value
+makes the calibration residual usually self-confirming, but the adapter's
+rendered transcript and Core's text-only delta are computed differently, so
+plausible estimator noise can persist into the EMA (key-scoped to the
+adapter's `(model, base_url)`). Closing this properly needs an upstream Core
+contract: preserve estimate provenance through `normalize_usage` and skip
+image-cost calibration for estimated rows while still anchoring context
+occupancy. Until then this is an accepted limitation, not a claim of exactness
+— and the alternative (no usage at all) is the #102 blind spot this revision
+closes.
 
 The rule is semantic, not numeric: no magnitude gate can make a consumption sum
-safe as an occupancy anchor. The decision is hardcoded in both engines
-(`parked/client.py::_completion`, `client.py` prompt-result handling); there is
-no eligibility flag, no configuration, and no compatibility layer. If a future
-ACP surface ever exposes a verified occupancy source, admitting it is a design
-change to `parked/usage_contract.py` first — never a local engine fork.
+safe as an occupancy anchor, and no gate is needed either — the estimate
+builder has no access to wire readings. The decision is hardcoded in both
+engines (`parked/client.py::_completion`, `client.py` prompt-result handling);
+there is no eligibility flag, no configuration, and no compatibility layer. If
+a future ACP surface ever exposes a verified occupancy source, admitting it is
+a design change to `parked/usage_contract.py` first — never a local engine
+fork.
+
+### Revision history
+
+- **issue #102 (v0.9.2):** pinned `completion.usage=None` to close the
+  contamination channel (see the S1–S4 samples below). Side effect: Core took
+  its usage-less path for every ACP turn — no usage anchor, no per-model usage
+  rows, and downstream reports (e.g. `hermes-kanban-capacity`) had to read the
+  adapter's own durable store to see ACP usage at all.
+- **estimated-usage channel (this revision):** the channel carries the
+  adapter-local estimate instead of `None`. Contamination stays structurally
+  impossible (the builder cannot see server readings), compaction anchors stay
+  at transcript scale, and plugin-to-plugin coupling disappears: usage reaches
+  consumers exclusively through Core's accounting path.
 
 ### Why: the 2026-11-26 production samples (anonymized S1–S4)
 
@@ -35,8 +92,9 @@ policed a channel that must not exist.
 
 ## Retired machinery (issue #102 debt cleanup)
 
-With `completion.usage` pinned to `None`, the following are removed from both
-engines (not dormant — deleted; history lives in git):
+With the server-reported breakdown excluded from the usage channel, the
+following were removed from both engines (not dormant — deleted; history lives
+in git):
 
 - the 8x growth-consistency gate and its tolerance constants (#87/#6);
 - the first-turn plausibility gate (#87);
@@ -76,16 +134,15 @@ identity (the behavioral-verdict ladder that used to promote it is retired):
     unverified, plus the same durable `usage_totals` (below) — since issue
     #124 the parked engine writes through the store the Replay engine uses,
     so switching engines no longer blinds per-session usage readers.
-- **Core `/usage` and downstream token statistics**: because
-  `completion.usage` is `None`, Core's `record_response_usage` takes its
-  usage-less path and records NO per-model usage rows for ACP turns; session
-  token totals stay at their schema defaults. `/usage` and any report built
-  on those rows therefore show zero token consumption for ACP sessions —
-  honestly zero, where before #102 they carried inflated sums (S2: 6.03M
-  cache-read tokens on a ~140K-token transcript). Rendering "this provider
-  reports no billing usage" distinctly from "this session consumed nothing"
-  is a downstream reporting concern, not a provider-boundary one (see
-  Downstream ownership).
+- **Core `/usage` and downstream token statistics**: `completion.usage`
+  carries the adapter estimate, so Core's `record_response_usage` records
+  per-model usage rows for ACP turns as ordinary measured rows
+  (`billing_provider=antigravity-acp`). These are adapter-observed estimates,
+  not billing: consumers that render them must mark them as estimates (the
+  `hermes-kanban-capacity` report prints `(추정)` on bridge-provider rows) and
+  must never read them as invoices or quota readings. Before this revision the
+  rows were absent (usage-less path); before #102 they carried inflated sums
+  (S2: 6.03M cache-read tokens on a ~140K-token transcript).
 
 No new telemetry system was introduced: every kept field rides the
 pre-existing attributes and state file above.
@@ -132,13 +189,18 @@ only (pinned in `tests/design_c/test_c_usage_store.py`).
 
 ### Read contract (downstream consumers)
 
-Readers (e.g. the `hermes-kanban-capacity` usage report) treat
-`usage_totals[<hermes_session_id>]` as observed server processing for that
-Hermes session across BOTH engines and any engine switch. `summed_tokens` is
-never billing, never context occupancy, and may under-report (zero-delta
-frames are omitted; subagent calls excluded). `usage_drop_counters` is
-additive fleet diagnostics, engine-merged. Entries are keyed by Hermes session
-id only; the native ACP session appears solely as its opaque hash.
+`usage_totals[<hermes_session_id>]` is fleet DIAGNOSTICS: observed server
+processing for that Hermes session across BOTH engines and any engine switch.
+`summed_tokens` is never billing, never context occupancy, and may under-report
+(zero-delta frames are omitted; subagent calls excluded). `usage_drop_counters`
+is additive fleet diagnostics, engine-merged. Entries are keyed by Hermes
+session id only; the native ACP session appears solely as its opaque hash.
+
+Per-turn token STATISTICS for consumers (e.g. the `hermes-kanban-capacity`
+usage report) come from Core's accounting path — the estimated
+`completion.usage` recorded as session usage rows — not from this store. No
+consumer may read this adapter-private file; the only sanctioned boundary
+between the adapter and any usage consumer is Hermes Core.
 
 Known limits: the server omits zero-delta frames and excludes subagent calls,
 so sums may under-report; there is no input/output split; failover-replayed
@@ -170,19 +232,19 @@ only. No prompt text, raw native IDs, credentials, or vendor payloads.
 
 ## Existing-anchor lifecycle (operational note)
 
-`completion.usage=None` prevents NEW anchors only. An in-memory
-`agent._usage_anchor` captured before this fix is NOT cleared by usage-less
-responses (Core's usage-less path never touches it) and keeps matching while
-the transcript prefix is stable. A restart is also NOT a reset: Core persists
-the anchor on the session row (`model_config._usage_anchor`) and restores it
-into a resumed session whenever the durable transcript still matches its
-fingerprint, so a tainted anchor survives gateway/process restarts and keeps
-firing the compression gate early until the fingerprint breaks (compaction,
-splice, or rewind) or a verified-usage provider re-anchors the session. No
-silent database rewrite is performed by this release. This is pinned by
-`test_tainted_anchor_persists_through_real_usage_less_recording` in the
-upstream lane, which drives Core's real `record_response_usage` for both the
-poisoning turn and the later usage-less turns.
+A pre-#102 contaminated in-memory `agent._usage_anchor` is NOT cleared by a
+missing usage reading, but under this revision every ACP turn supplies the
+adapter estimate, and Core's `record_response_usage` re-anchors on every
+usable reading — so the next recorded turn REPLACES a tainted anchor with the
+honest estimate and the compression gate stops firing early. A restart is not
+a reset: Core persists the anchor on the session row
+(`model_config._usage_anchor`) and restores it into a resumed session whenever
+the durable transcript still matches its fingerprint; the restored anchor
+survives until the next recording replaces it. No silent database rewrite is
+performed by this release. This is pinned by
+`test_tainted_anchor_is_replaced_by_estimated_usage_recording` in the upstream
+lane, which drives Core's real `record_response_usage` for both the poisoning
+turn and the later estimated-usage turns.
 
 ## Validation strategy: CI vs live canary
 
@@ -196,9 +258,10 @@ their honest limits are recorded here so nobody re-conflates them.
   S4-shaped e2e), `tests/design_c/test_c_usage_semantics.py`,
   `tests/design_c/test_c_usage_store.py` (issue #124 durable writer),
   `tests/test_llm_backend_policy_e2e.py`, `tests/test_121_client_stabilization.py`.
-  These prove: no `completion.usage` on ANY server-reported shape (plausible,
-  inflated, S4, malformed), consumption telemetry survives with the honest
-  scope, and no gate state exists (`RETIRED_NAMES` removal pin in
+  These prove: on ANY server-reported shape (plausible, inflated, S4,
+  malformed) the usage channel carries only the adapter estimate — never a
+  server reading — consumption telemetry survives with the honest scope, and
+  no gate state exists (`RETIRED_NAMES` removal pin in
   `tests/test_usage_contract_single_owner.py`).
 - Core boundary (upstream-compatibility job, unmodified Hermes):
   `tests/test_upstream_hermes_runtime_contracts.py` — FULL-PATH regressions
@@ -207,10 +270,11 @@ their honest limits are recorded here so nobody re-conflates them.
   (normalize_usage → anchor → `_preflight_request_tokens` →
   `ContextCompressor.should_compress`): all four incidents poison the anchor
   and fire the compression gate against the true transcript. GREEN drives the
-  SHIPPED Replay and Parked-MCP engines against the same reports: no anchor
-  forms, the local estimate governs, the gate never fires early. A lifecycle
-  test pins that an existing tainted anchor survives usage-less turns through
-  the same real recording path.
+  SHIPPED Replay and Parked-MCP engines against the same reports: the anchor
+  forms at adapter-observed (probe) scale only, never wire scale, and the gate
+  never fires early. A lifecycle test pins that an existing tainted anchor is
+  REPLACED by the next estimated-usage recording through the same real
+  recording path.
 - Red→Green evidence: the contract tests fail against `c52bc8e` (pre-fix)
   — verified in a throwaway worktree — and pass on this branch.
 
@@ -224,14 +288,31 @@ an endurance test:
   direct-child teardown.
 - Semantic regression (`usage_contract` verdict): for EVERY judged turn, the
   server's actual prompt-result usage is read off the wire and the engine's
-  surfaced `completion.usage` is inspected. Server reported + engine
-  suppressed → `suppressed` PASS. Engine surfaced the sum (or invented usage)
-  → FAIL, exactly reproducing the production breach shape. Server never
-  reported usage → `unavailable` = NOT OBSERVED (inconclusive) — never a PASS.
+  surfaced `completion.usage` is inspected against three independent signals.
+  Any surfaced bucket equal to a server-reported figure →
+  `surfaced_consumption_sum` FAIL (production breach shape, checked first).
+  Missing usage channel → `usage_channel_missing` FAIL. Marker not strictly
+  `estimated=True` → `usage_provenance_unmarked` FAIL. The marker is a stamp
+  CONVENTION (a boolean any hand-built object could set), not proof by
+  itself: the AST shape gate (only the contract module may construct
+  usage-shaped objects in the plugin tree) and the floor below are BOUNDED
+  checks, not proof — they catch the historical breach shape and any
+  under-pricing of the observed transcript, but a deliberately forged value
+  that is marked, non-colliding, and above the transcript floor would pass.
+  Non-numeric or negative totals → `surfaced_total_not_numeric`
+  FAIL (fail closed). Surfaced total below the transcript the canary
+  independently estimated for that turn → `estimate_below_observed_transcript`
+  FAIL (a marked but arbitrary value cannot price less than the text it must
+  have covered). All signals clean → `estimated_usage` PASS. Server never
+  reported usage → the contamination channel was not exercised
+  (`estimated_no_server_report`), noted in the summary.
 - NOT covered by the canary (CI-only or unverified): long multi-hour
   endurance, real Core-side compaction decisions in the canary process, and
   anchor lifecycle across restarts. Treat those as NOT RUN unless separately
-  executed.
+  executed. The judged-turn set is the final tool-round completion plus the
+  follow-up turn (paired by prompt id when the server reports ids); earlier
+  tool rounds of the same request are not individually judged in CI — the
+  AST shape gate and the ledger unit tests cover their construction.
 
 ## Downstream ownership
 

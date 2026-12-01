@@ -242,6 +242,202 @@ def test_duplicate_regeneration_rejects_blocked_tool(monkeypatch):
     assert len(turns) == 3
 
 
+def test_ledger_anchor_survives_same_session_correction(monkeypatch) -> None:
+    """Round-4 review P2: an in-session correction must NOT collapse the
+    occupancy anchor onto the last instruction sent.  The anchor is the
+    prompt that ESTABLISHED the surviving session; the real
+    _run_prompt_traced machinery must be exercised (stubbing only
+    _run_prompt_once), because a _run_prompt stub never emits the
+    metadata."""
+    _, client, client_module = _load(monkeypatch)
+    seen: list[tuple[str, str]] = []
+
+    def fake_once(prompt_text, **kwargs):
+        seen.append((prompt_text, str(kwargs.get("resume_session_id") or "")))
+        sr = kwargs["session_result"]
+        sr.update(
+            session_id="session-a",
+            resumed=bool(kwargs.get("resume_session_id")),
+            native_activity={"native_tool_calls": []},
+        )
+        if len(seen) == 1:
+            return "I inspected router.py:42 and found a race.", ""
+        return _valid_call(), ""
+
+    monkeypatch.setattr(client, "_run_prompt_once", fake_once)
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    assert len(seen) == 2 and seen[1][1] == "session-a"
+    establishing_prompt = seen[0][0]
+    assert completion.usage.prompt_tokens == est(establishing_prompt), (
+        "anchor collapsed onto the correction instruction instead of the "
+        "prompt that established the session"
+    )
+
+
+def test_ledger_anchor_follows_rebuilt_session(monkeypatch) -> None:
+    """Round-4 review P2: when a correction call's resume misses and the
+    transport rebuilds with a full replay, the anchor must price THAT
+    replay (which may carry correction labels), not the original prompt."""
+    _, client, client_module = _load(monkeypatch)
+    seen: list[tuple[str, str]] = []
+
+    def fake_once(prompt_text, **kwargs):
+        seen.append((prompt_text, str(kwargs.get("resume_session_id") or "")))
+        sr = kwargs["session_result"]
+        if len(seen) == 1:
+            sr.update(
+                session_id="session-a", resumed=False,
+                native_activity={"native_tool_calls": []},
+            )
+            return "I inspected router.py:42 and found a race.", ""
+        if len(seen) == 2:
+            raise RuntimeError("No session with this id")
+        sr.update(
+            session_id="session-b", resumed=False,
+            native_activity={"native_tool_calls": []},
+        )
+        return _valid_call(), ""
+
+    monkeypatch.setattr(client, "_run_prompt_once", fake_once)
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    assert len(seen) == 3 and seen[1][1] == "session-a" and seen[2][1] == ""
+    replay = seen[2][0]
+    assert completion.usage.prompt_tokens == est(replay), (
+        "anchor must price the full replay that established the surviving session"
+    )
+
+
+def test_ledger_anchor_survives_strict_regeneration_after_rebuild(monkeypatch) -> None:
+    """Round-5 review P2: a strict malformed regeneration replaces the
+    session_result dict with a fresh one; the establishing prompt of the
+    SURVIVING session (here, a correction-triggered rebuild replay that is
+    strictly larger than the original prompt) must carry across the swap,
+    not collapse onto the original-prompt fallback."""
+    _, client, client_module = _load(monkeypatch)
+    seen: list[tuple[str, str]] = []
+
+    def fake_once(prompt_text, **kwargs):
+        seen.append((prompt_text, str(kwargs.get("resume_session_id") or "")))
+        sr = kwargs["session_result"]
+        if len(seen) == 1:
+            sr.update(
+                session_id="session-a", resumed=False,
+                native_activity={"native_tool_calls": []},
+            )
+            return "I inspected router.py:42 and found a race.", ""
+        if len(seen) == 2:
+            raise RuntimeError("No session with this id")
+        if len(seen) == 3:
+            sr.update(
+                session_id="session-b", resumed=False,
+                native_activity={"native_tool_calls": []},
+            )
+            return _malformed_call(), ""
+        sr.update(
+            session_id="session-b", resumed=True,
+            native_activity={"native_tool_calls": []},
+        )
+        return _valid_call(), ""
+
+    monkeypatch.setattr(client, "_run_prompt_once", fake_once)
+    completion = client.chat.completions.create(
+        model="fake-model-b-high",
+        messages=[dict(_REVIEW_MESSAGE, content=_REVIEW_MESSAGE["content"] + " (case E)")],
+        tools=[_tool_schema("read_file")],
+    )
+    est = client_module.estimate_tokens
+    assert len(seen) == 4
+    assert seen[1][1] == "session-a" and seen[2][1] == "" and seen[3][1] == "session-b"
+    establishing_replay = seen[2][0]
+    assert completion.usage.prompt_tokens == est(establishing_replay), (
+        "strict regeneration dropped the survivor's establishing prompt; "
+        "anchor must carry across the session_result dict swap"
+    )
+    assert (
+        completion.usage.prompt_tokens + completion.usage.completion_tokens
+        == completion.usage.total_tokens
+    )
+
+
+def test_resume_identity_mismatch_is_class_local_not_textual(monkeypatch) -> None:
+    """Round-4 review P1: the rebuild trigger is the dedicated exception
+    CLASS, never free text — a server error merely naming the phrase must
+    not arm a full replay after native side effects."""
+    _, _, client_module = _load(monkeypatch)
+    assert client_module._resume_session_missing(
+        RuntimeError("server hiccup: resume identity mismatch detected upstream")
+    ) is False
+    assert issubclass(client_module._ResumeIdentityMismatchError, RuntimeError)
+
+
+def test_rebuilt_correction_session_discards_stale_dropped_charges(monkeypatch) -> None:
+    """Round-3 review P2: when a correction call rebuilds the session (resume
+    miss / failover / resume identity mismatch), outputs discarded in the
+    ABANDONED session must not be charged to the survivor."""
+    _, client, client_module = _load(monkeypatch)
+    responses = [
+        "I inspected router.py:42 and found a race.",  # ungrounded -> gate
+        _valid_call(),  # correction turn (rebuilds the session)
+    ]
+    state = {"n": 0}
+
+    def fake_run_prompt(prompt_text, **kwargs):
+        state["n"] += 1
+        kwargs["session_result"].update(
+            session_id=f"session-{state['n']}",
+            resumed=bool(kwargs["resume_session_id"]),
+            native_activity={"native_tool_calls": []},
+        )
+        if state["n"] == 2:
+            kwargs["session_result"]["session_rebuilt"] = True
+        return responses[state["n"] - 1], ""
+
+    monkeypatch.setattr(client, "_run_prompt", fake_run_prompt)
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    final_call = est("read_file") + est(json.dumps({"path": "router.py"}))
+    # The ungrounded reply and the correction instruction lived in the
+    # ABANDONED session: only the survivor's own output is charged.
+    assert abs(completion.usage.completion_tokens - final_call) <= 2, (
+        f"completion_tokens={completion.usage.completion_tokens}, "
+        f"expected~={final_call} (stale pre-rebuild charges leaked)"
+    )
+
+
+def test_correction_discarded_outputs_are_charged_to_usage_ledger(monkeypatch) -> None:
+    """Round-2 review P2: the ungrounded reply, the malformed envelope and
+    both correction instructions stay in the SAME native session; the usage
+    ledger must charge them, not only the final surfaced output."""
+    _, client, client_module = _load(monkeypatch)
+    _fake_run_prompt(
+        client,
+        monkeypatch,
+        [
+            "I inspected router.py:42 and found a race.",  # ungrounded -> gate
+            _malformed_call(),  # malformed inside read-evidence correction
+            _valid_call(),  # regenerated (final)
+        ],
+    )
+
+    completion = _create(client)
+    est = client_module.estimate_tokens
+    dropped = (
+        est("I inspected router.py:42 and found a race.")
+        + est(client_module._READ_EVIDENCE_CORRECTION)
+        + est(_malformed_call())
+        + est(client_module._MALFORMED_TOOL_CALL_CORRECTION)
+    )
+    final_call = est("read_file") + est(json.dumps({"path": "router.py"}))
+    # Exact within whitespace noise of the cleaned final text: the discarded
+    # attempts are charged ONCE each, the final output once.
+    assert abs(completion.usage.completion_tokens - (dropped + final_call)) <= 2, (
+        f"completion_tokens={completion.usage.completion_tokens}, "
+        f"expected~={dropped + final_call} (dropped={dropped}, final={final_call})"
+    )
+
+
 def test_malformed_in_read_evidence_correction_recovers_in_same_session(monkeypatch) -> None:
     """One malformed read-evidence turn recovers with one same-session regeneration."""
     _, client, _ = _load(monkeypatch)

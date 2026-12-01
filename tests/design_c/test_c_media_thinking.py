@@ -299,12 +299,19 @@ def test_replay_keeps_the_active_copy_of_a_repeated_system_message_full():
 def test_usage_update_frames_are_never_billing_usage(tmp_path):
     """Semantics split (issue #6 class): frames feed ONE unverified observation channel, never ``completion.usage``."""
     from antigravity_acp_mcp.client import _completion
+    from antigravity_acp_mcp.usage_contract import estimate_tokens
     conv, _ = make_conv(tmp_path, [[{"usage": {"used": 1200, "size": 1000000, "inputTokens": 900,
                                                "outputTokens": 40}}, {"text": "hi"}]])
     try:
         r = conv.run([SYS, {"role": "user", "content": "q"}], TOOLS, "m")
         c = _completion(r, "m")
-        assert c.usage is None  # no prompt-result breakdown -> Hermes' own estimate stands
+        # Frames never enter usage: the channel carries only the adapter's own
+        # estimate, and no frame reading (1200/900/1000000/40) appears in it.
+        assert c.usage is not None
+        assert c.usage.completion_tokens == estimate_tokens("hi")
+        assert c.usage.total_tokens < 10_000
+        assert {c.usage.prompt_tokens, c.usage.completion_tokens}.isdisjoint(
+            {1200, 900, 1000000, 40})
         obs = c.antigravity_usage_observations
         assert obs["used"] == 1200 and obs["size"] == 1000000
         assert obs["is_billing_usage"] is False

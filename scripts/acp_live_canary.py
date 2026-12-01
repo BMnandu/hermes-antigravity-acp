@@ -470,23 +470,62 @@ def _teardown_verdict(exited: list[bool]) -> str:
 
 
 def _usage_verdict(turns: list[dict[str, Any]]) -> tuple[str, str]:
-    """Issue #102 contract: the ACP ``session/prompt`` result usage is a
-    per-turn CONSUMPTION sum over the server's internal model calls, never a
-    verified single-request occupancy reading, so it may NEVER surface as
-    ``completion.usage`` — Hermes Core anchors context occupancy (and its
-    premature-compaction decision) on that field.  Surfacing it fails the
-    contract, whether or not the server reported it (surfacing an
-    unreported figure is invented usage).  If the server never reported any
-    usage, the contamination channel was never exercised: NOT OBSERVED
-    (inconclusive), never a PASS.
+    """Estimated-usage contract (issue #102 revision): ``completion.usage``
+    carries ONLY the adapter-local estimate.  Two independent provenance
+    signals, not just value comparison:
+
+    1. collision — no surfaced bucket may equal a server-reported figure
+       (Hermes Core anchors context occupancy on that field; reproducing the
+       production breach shape fails the contract);
+    2. marker — only the contract builder stamps ``estimated=True``, so a
+       surfaced usage WITHOUT the marker did not come from the contract,
+       whatever its values say (a transformed or halved server sum passes
+       equality but never passes the marker).
+
+    A surfaced estimate is the designed steady state; a missing usage channel
+    is a regression.  When the server never reported usage the contamination
+    channel was not exercised, but the estimate channel is still verified
+    present and marked.
+
+    3. floor — the surfaced total must cover the transcript the canary
+       INDEPENDENTLY observed for that turn (`local_estimate_tokens`): the
+       adapter's estimate prices a superset of that text (system prompt,
+       tools, sent transcript, generated output), so a surfaced total BELOW
+       the observed transcript is an estimate no honest builder produced
+       (round-2 review P2: a marked but arbitrary value must not pass).
+       Both figures must be plain non-negative ints — None, bools, strings
+       and NaN fail closed as `surfaced_total_not_numeric` (round-3 review
+       P2: the floor must not silently pass a non-numeric total).
     """
-    if any(not t["server_reported"] and t["engine_surfaced_usage"] for t in turns):
-        return "invented_usage", "fail"
-    if any(t["engine_surfaced_usage"] for t in turns):
+    if not turns:
+        return "no_judged_turns", "fail"
+    if any(t["surfaced_matches_server_reading"] for t in turns):
         return "surfaced_consumption_sum", "fail"
+    if not all(t["engine_surfaced_usage"] for t in turns):
+        return "usage_channel_missing", "fail"
+    if not all(t.get("estimate_marked") is True for t in turns):
+        return "usage_provenance_unmarked", "fail"
+    for t in turns:
+        surfaced = t.get("surfaced_total")
+        local = t.get("local_estimate_tokens")
+        # Fail CLOSED on shape anomalies (round-3 review P2): None, bools,
+        # strings and NaN must not silently pass the floor.  The contract
+        # builder emits plain non-negative ints; anything else means the
+        # surfaced object did not come from a sane estimate pipeline.
+        if (
+            isinstance(surfaced, bool)
+            or not isinstance(surfaced, int)
+            or surfaced < 0
+            or isinstance(local, bool)
+            or not isinstance(local, int)
+            or local < 0
+        ):
+            return "surfaced_total_not_numeric", "fail"
+        if surfaced < local:
+            return "estimate_below_observed_transcript", "fail"
     if not any(t["server_reported"] for t in turns):
-        return "unavailable", "inconclusive"
-    return "suppressed", "pass"
+        return "estimated_no_server_report", "pass"
+    return "estimated_usage", "pass"
 
 
 def _cancel_verdict(probe: dict[str, Any]) -> str:
@@ -1553,11 +1592,12 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
                 "pass" if follow_up["same_session_no_new"] else "fail"
             )
 
-            # Usage contract (issue #102): the server's prompt-result usage is
-            # a consumption sum and must NEVER surface as completion.usage on
-            # ANY turn (plausible, inflated, or malformed shapes alike).  The
-            # engine surfacing it fails the contract; the server never
-            # reporting it is NOT OBSERVED.
+            # Usage contract (issue #102 revision): completion.usage carries
+            # only the adapter-local estimate; no surfaced bucket may equal a
+            # server-reported figure (plausible, inflated, or malformed shapes
+            # alike).  Exact-equality collision between an estimate and a
+            # server bucket is possible in principle and negligible at real
+            # traffic magnitudes; a hit is still worth a human look.
             observations = getattr(third, "antigravity_usage_observations", None)
             prompt_ids = [entry["frame"].get("id")
                           for entry in out_frames("session/prompt")][:2]
@@ -1567,9 +1607,27 @@ def run_parked(args, module, recorder: FrameRecorder, evidence_dir: Path,
             for raw_usage, completion, local in zip(
                     (server_prompt_usage(pid) for pid in prompt_ids),
                     (turn1_completion, third), turn_locals):
+                usage = getattr(completion, "usage", None)
+                surfaced = set() if usage is None else {
+                    getattr(usage, "prompt_tokens", None),
+                    getattr(usage, "completion_tokens", None),
+                    getattr(usage, "total_tokens", None)}
+                reported = set()
+                if isinstance(raw_usage, dict):
+                    reported = {v for v in raw_usage.values()
+                                if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                elif isinstance(raw_usage, (list, tuple)):
+                    reported = {v for v in raw_usage
+                                if isinstance(v, (int, float)) and not isinstance(v, bool)}
                 usage_turns.append({
                     "server_reported": raw_usage is not None,
-                    "engine_surfaced_usage": getattr(completion, "usage", None) is not None,
+                    "engine_surfaced_usage": usage is not None,
+                    "surfaced_matches_server_reading": bool(surfaced & reported),
+                    # STRICT provenance marker: only the contract builder
+                    # stamps ``estimated=True``; a truthy non-boolean is not
+                    # the contract's stamp (round-2 review P2).
+                    "estimate_marked": getattr(usage, "estimated", False) is True,
+                    "surfaced_total": None if usage is None else getattr(usage, "total_tokens", None),
                     "local_estimate_tokens": local,
                 })
             server_report_status, verdicts["usage_contract"] = _usage_verdict(usage_turns)

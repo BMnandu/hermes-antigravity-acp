@@ -48,6 +48,7 @@ PLUGIN_DIR = ROOT / "hermes-plugin" / "antigravity-acp"
 
 ENGINE_FILES = {
     "Replay engine client": PLUGIN_DIR / "client.py",
+    "Parked-MCP engine client": PLUGIN_DIR / "parked" / "client.py",
     "Parked-MCP conversation": PLUGIN_DIR / "parked" / "conversation.py",
 }
 CONTRACT_FILE = PLUGIN_DIR / "parked" / "usage_contract.py"
@@ -61,6 +62,8 @@ CONTRACT_NAMES = {
     "usage_update_valid",
     "estimate_tokens",
     "transcript_tokens",
+    "estimated_completion_usage",
+    "image_estimate_tokens",
 }
 FORBIDDEN_OWN_NAMES = CONTRACT_NAMES | {f"_{name}" for name in CONTRACT_NAMES}
 
@@ -137,6 +140,31 @@ def test_engines_never_rebind_a_contract_name() -> None:
     for label, path in ENGINE_FILES.items():
         stolen = _owned_names(path) & FORBIDDEN_OWN_NAMES
         assert not stolen, f"{label} re-binds contract-owned name(s): {sorted(stolen)}"
+
+
+def test_only_the_contract_builds_the_usage_shape() -> None:
+    """Name-binding gates miss a hand-rolled ``SimpleNamespace(prompt_tokens=...)``
+    and a differently named builder.  Shape construction itself is the pin:
+    no plugin module except the contract may construct a usage-shaped object.
+    This is a narrow regression pin, not comprehensive provenance enforcement:
+    alias constructors, ``**kwargs`` splats, and attribute-assignment shapes
+    are out of scope by design (the marker verdict in the live canary covers
+    what this AST gate cannot see).
+    """
+    offenders: dict[str, list[int]] = {}
+    for path in sorted(PLUGIN_DIR.rglob("*.py")):
+        if path == CONTRACT_FILE:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", "")) == "SimpleNamespace"
+                and any(keyword.arg in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                         for keyword in node.keywords)
+            ):
+                offenders.setdefault(str(path.relative_to(PLUGIN_DIR)), []).append(node.lineno)
+    assert not offenders, f"usage-shaped SimpleNamespace built outside the contract: {offenders}"
 
 
 def test_contract_module_owns_the_full_contract() -> None:

@@ -128,7 +128,7 @@ def test_readme_status_table_states_floor_os_catalog_and_quota() -> None:
     assert "Credential-free CI does not validate authentication or real inference" in status
     assert "no published end-to-end authentication or inference result" in status
     assert '"/quota"' in status or "`/quota`" in status
-    assert "completion.usage=None" in status
+    assert "adapter-local estimate" in status
     assert "1.5.2" in status
     assert "dl.google.com" in status
 
@@ -152,7 +152,7 @@ def test_quota_unavailable_and_usage_distinction_stated() -> None:
     for relative, text in (("README.md", readme), ("docs/data-and-permissions.md", data_doc)):
         assert "/quota" in text, relative
         assert "unavailable" in text.lower(), relative
-    assert "completion.usage=None" in readme
+    assert "adapter-local token estimate" in readme
     assert "context_occupancy" in readme
     assert "never populate request usage" in readme
     assert "context-occupancy counters" in _collapsed("docs/troubleshooting.md").lower()

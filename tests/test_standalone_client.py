@@ -1036,6 +1036,146 @@ def test_native_activity_survives_prompt_error(monkeypatch) -> None:
     assert result["native_activity"]["native_tool_calls"][0]["tool_call_id"] == "activity-1"
 
 
+def test_continuation_occupancy_ledger_charges_delta_once(monkeypatch) -> None:
+    """Round-1 review P1: the registry and completion.usage share ONE
+    occupancy ledger.  The old code charged the continuation delta twice in
+    the registry (prior_native_tokens already contained it) and retained only
+    the surfaced answer, not the generated reasoning.  The registry value
+    must equal prompt estimate + full output estimate (answer AND reasoning).
+    """
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    first_messages = [{"role": "user", "content": "first request"}]
+    second_messages = [
+        *first_messages,
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second request"},
+    ]
+
+    def first_run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="ledger-session", resumed=False)
+        return "first answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", first_run)
+    first = client.chat.completions.create(model="gemini-test", messages=first_messages)
+    assert first.usage.estimated is True
+    registry = client_module.conversation_registry
+    affinity = client_module._conversation_affinity(first_messages, client._acp_cwd)
+    state1 = registry.get(affinity)
+    assert state1 is not None
+    assert state1.native_tokens == first.usage.prompt_tokens + first.usage.completion_tokens
+
+    delta_seen: list[str] = []
+
+    def second_run(prompt_text, **kwargs):
+        delta_seen.append(prompt_text)
+        kwargs["session_result"].update(session_id="ledger-session", resumed=True)
+        return "second answer", "pondering the second request carefully"
+
+    monkeypatch.setattr(client, "_run_prompt", second_run)
+    second = client.chat.completions.create(model="gemini-test", messages=second_messages)
+    assert "Hermes continuation delta" in delta_seen[-1]
+    # The resumed-turn prompt estimate = prior registry occupancy + delta ONCE.
+    assert second.usage.prompt_tokens == state1.native_tokens + est(delta_seen[-1])
+    state2 = registry.get(affinity)
+    assert state2 is not None
+    # No double charge: registry = prompt + FULL output (answer + reasoning).
+    assert state2.native_tokens == second.usage.prompt_tokens + second.usage.completion_tokens
+    assert second.usage.completion_tokens == est(
+        "second answer") + est("pondering the second request carefully")
+
+
+def test_failover_new_session_anchors_on_full_replay_not_old_prior(monkeypatch) -> None:
+    """Round-2 review P1: a mid-request failover creates a NEW session and a
+    later same-session correction resumes THAT session (final resumed=True).
+    The ledger must not reuse the OLD session's prior_native_tokens — session
+    IDENTITY, not the resume intent, proves continuity; the full replay text
+    is the anchor for the session this request actually established."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    first_messages = [{"role": "user", "content": "first request"}]
+
+    def first_run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="old-session", resumed=False)
+        return "first answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", first_run)
+    client.chat.completions.create(model="gemini-test", messages=first_messages)
+
+    second_messages = [
+        *first_messages,
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second request"},
+    ]
+    seen: dict[str, object] = {}
+
+    def second_run(prompt_text, **kwargs):
+        seen["full"] = kwargs["full_prompt_text"]
+        seen["resume_arg"] = kwargs["resume_session_id"]
+        # failover created a NEW session; the correction resumed THAT one
+        kwargs["session_result"].update(session_id="failover-session", resumed=True)
+        return "second answer", ""
+
+    monkeypatch.setattr(client, "_run_prompt", second_run)
+    reply = client.chat.completions.create(model="gemini-test", messages=second_messages)
+    # The original decision WAS a continuation of the old session...
+    assert seen["resume_arg"] == "old-session"
+    # ...but the surviving session is new: anchor = full replay, not prior+delta.
+    assert reply.usage.prompt_tokens == est(str(seen["full"]))
+    registry = client_module.conversation_registry
+    affinity = client_module._conversation_affinity(second_messages, client._acp_cwd)
+    state = registry.get(affinity)
+    assert state is not None
+    assert state.native_tokens == reply.usage.prompt_tokens + reply.usage.completion_tokens
+
+
+def test_fresh_replay_with_resumed_correction_anchors_on_full_replay(monkeypatch) -> None:
+    """Round-1 review P1: a resumed flag reported by a later correction
+    attempt must not anchor the estimate on the ZERO prior of a fresh-replay
+    decision.  The session was established by this request's full replay, so
+    the full replay text is the occupancy floor (old code published 0 and
+    Core kept a stale anchor)."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    def run(prompt_text, **kwargs):
+        # No resume decision was made (fresh replay), yet the final attempt
+        # reports resumed=True — the same-session-correction shape.
+        assert not kwargs["resume_session_id"]
+        kwargs["session_result"].update(session_id="corr-session", resumed=True)
+        return "answer text", ""
+
+    monkeypatch.setattr(client, "_run_prompt", run)
+    reply = client.chat.completions.create(
+        model="gemini-test", messages=[{"role": "user", "content": "one-shot request"}])
+    assert reply.usage.prompt_tokens >= est("one-shot request") > 0
+
+
+def test_image_blocks_are_priced_in_replay_occupancy(monkeypatch) -> None:
+    """Round-1 review P1: a valid anchor makes Core skip its own image-aware
+    rough estimate, so the replay prompt estimate must price image blocks at
+    Core's per-image cost instead of ignoring them."""
+    _, client, client_module = _load(monkeypatch)
+    est = client_module.estimate_tokens
+
+    def run(prompt_text, **kwargs):
+        kwargs["session_result"].update(session_id="img-session", resumed=False)
+        return "described", ""
+
+    monkeypatch.setattr(client, "_run_prompt", run)
+    reply = client.chat.completions.create(
+        model="gemini-test",
+        messages=[{"role": "user", "content": [
+            {"type": "text", "text": "describe this image"},
+            {"type": "image_url",
+             "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}},
+        ]}])
+    assert reply.usage.prompt_tokens >= (
+        est("describe this image") + client_module.image_estimate_tokens(1))
+
+
 def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> None:
     """When the estimated native session size nears the harness cap, rotate
     to a fresh session with a full replay instead of letting the server die."""
@@ -1056,7 +1196,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
 
     monkeypatch.setattr(client, "_run_prompt", first_run)
     first = client.chat.completions.create(model="gemini-test", messages=first_messages)
-    assert first.usage is None
+    assert first.usage is not None  # server-reported usage never synthesized; estimate only
+    assert first.usage.completion_tokens == client_module.estimate_tokens("first answer")
     assert first.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in first.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1072,7 +1213,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
     second = client.chat.completions.create(model="gemini-test", messages=second_messages)
     assert seen and seen[-1][1] == "aging-session"
     assert "Hermes continuation delta" in seen[-1][0]
-    assert second.usage is None
+    assert second.usage is not None
+    assert second.usage.completion_tokens == client_module.estimate_tokens("second answer")
     assert second.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in second.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1104,7 +1246,8 @@ def test_session_rotates_proactively_before_native_token_limit(monkeypatch) -> N
     assert seen and seen[-1][1] == ""
     assert "Hermes continuation delta" not in seen[-1][0]
     assert "third request" in seen[-1][0]
-    assert third.usage is None
+    assert third.usage is not None
+    assert third.usage.completion_tokens == client_module.estimate_tokens("third answer")
     assert third.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in third.antigravity_usage_telemetry["request_usage"].values())
 
@@ -1446,8 +1589,8 @@ def test_non_protocol_tool_response_example_is_preserved(monkeypatch) -> None:
 
 
 
-def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeypatch) -> None:
-    _, client, _ = _load(monkeypatch)
+def test_completion_reports_adapter_estimate_instead_of_fabricated_zero(monkeypatch) -> None:
+    _, client, client_module = _load(monkeypatch)
 
     def fake_run_prompt(prompt_text, **kwargs):
         kwargs["session_result"].update(session_id="session-usage")
@@ -1460,7 +1603,8 @@ def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeyp
         messages=[{"role": "user", "content": "hello"}],
     )
 
-    assert completion.usage is None
+    assert completion.usage is not None  # adapter estimate, never server readings
+    assert completion.usage.completion_tokens == client_module.estimate_tokens("done")
     assert completion.choices[0].message.content == "done"
     telemetry = completion.antigravity_usage_telemetry
     assert telemetry["schema_id"] == "antigravity-acp-usage-v1"
@@ -1481,7 +1625,7 @@ def test_completion_reports_usage_unavailable_instead_of_fabricated_zero(monkeyp
     assert "hello" not in json.dumps(telemetry)
 
 
-def test_stream_usage_chunk_preserves_unavailable_usage(monkeypatch) -> None:
+def test_stream_usage_chunk_carries_adapter_estimate(monkeypatch) -> None:
     _, client, client_module = _load(monkeypatch)
 
     def fake_run_prompt(prompt_text, **kwargs):
@@ -1505,7 +1649,8 @@ def test_stream_usage_chunk_preserves_unavailable_usage(monkeypatch) -> None:
         stream=True,
     )
 
-    assert chunks[-1].usage is None
+    assert chunks[-1].usage is not None  # adapter estimate, never server readings
+    assert chunks[-1].usage.completion_tokens == client_module.estimate_tokens("done")
     assert chunks.antigravity_usage_telemetry is bridged["telemetry"]
     assert chunks.antigravity_usage_telemetry["status"] == "unavailable"
     assert all(

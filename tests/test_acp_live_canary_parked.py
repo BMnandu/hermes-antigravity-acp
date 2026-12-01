@@ -407,11 +407,13 @@ def test_parked_fake_lane_full_round(canary, monkeypatch, tmp_path):
     assert summary["model_selection"]["selection_request"] == "exact"
     assert summary["model_selection"]["selection_response_ok"] is True
 
-    # Issue #102: the fake reports plausible prompt-result usage; the engine
-    # must SUPPRESS it (completion.usage None on every turn).
-    assert summary["usage"]["server_report_status"] == "suppressed"
-    assert summary["usage"]["final_turn_reported"] is None
-    assert all(t["server_reported"] and not t["engine_surfaced_usage"]
+    # Estimated-usage contract: the fake reports plausible prompt-result
+    # usage; the engine surfaces ONLY its own estimate — no surfaced bucket
+    # may equal a server-reported figure.
+    assert summary["usage"]["server_report_status"] == "estimated_usage"
+    assert summary["usage"]["final_turn_reported"] is not None
+    assert all(t["server_reported"] and t["engine_surfaced_usage"]
+               and not t["surfaced_matches_server_reading"]
                for t in summary["usage"]["turns"])
 
     containment = summary["containment"]
@@ -468,23 +470,28 @@ def test_parked_model_selection_error_fails_run(canary, monkeypatch, tmp_path):
     assert code == 1 and summary["overall"] == "fail"
 
 
-def test_parked_inflated_usage_suppressed_passes_contract(canary, monkeypatch, tmp_path):
-    """#102: the server reports inflated prompt-result usage and the engine
-    never surfaces it as completion.usage — that is PASS (the #87 gate that
-    used to reject it is retired with the channel it policed)."""
+def test_parked_inflated_usage_never_enters_the_estimate(canary, monkeypatch, tmp_path):
+    """#102 revision: the server reports inflated prompt-result usage and the
+    engine's usage channel stays at adapter-estimate scale — no surfaced
+    bucket equals a server figure (the #87 gate that used to reject the sum
+    is retired with the channel it policed)."""
     code, summary, _, _, _, _ = _run_parked(
         canary, monkeypatch, tmp_path, "parked_inflated_usage")
     assert code == 0 and summary["overall"] == "pass"
-    assert summary["usage"]["server_report_status"] == "suppressed"
-    assert all(t["server_reported"] and not t["engine_surfaced_usage"]
+    assert summary["usage"]["server_report_status"] == "estimated_usage"
+    assert all(t["server_reported"] and t["engine_surfaced_usage"]
+               and not t["surfaced_matches_server_reading"]
+               and t["estimate_marked"]
                for t in summary["usage"]["turns"])
-    assert summary["usage"]["final_turn_reported"] is None
+    assert summary["usage"]["final_turn_reported"]["total_tokens"] < 10_000
     assert summary["verdicts"]["usage_contract"] == "pass"
 
 
 def _surface_usage(canary, monkeypatch, original_loader, only_first=False):
-    """Witness: a regressed engine that puts the consumption sum onto the
-    completion (the exact 2026-11-26 production breach).
+    """Witness: a regressed engine that copies the server's consumption sum
+    onto the completion (the exact 2026-11-26 production breach) — the fake
+    lane reports {inputTokens: 40, outputTokens: 8, totalTokens: 48}, so the
+    injected split is that reported sum verbatim.
 
     ``only_first`` surfaces on the first TEXT completion (a tool-call
     completion carries no text and is not one of the turns the canary
@@ -502,7 +509,7 @@ def _surface_usage(canary, monkeypatch, original_loader, only_first=False):
             if not only_first or (result.get("text") and state["surfaced"] == 0):
                 state["surfaced"] += 1
                 completion.usage = __import__("types").SimpleNamespace(
-                    prompt_tokens=900, completion_tokens=50, total_tokens=950)
+                    prompt_tokens=40, completion_tokens=8, total_tokens=48)
             return completion
 
         client_mod._completion = surfacing
@@ -513,12 +520,46 @@ def _surface_usage(canary, monkeypatch, original_loader, only_first=False):
 
 def test_parked_surfaced_usage_fails_contract(canary, monkeypatch, tmp_path):
     """#102: an engine that surfaces the server's consumption sum on the
-    completion (opening Core's anchor-contamination channel) FAILS."""
+    completion (opening Core's anchor-contamination channel) FAILS — the
+    surfaced buckets collide with the reported figures."""
     _surface_usage(canary, monkeypatch, canary.load_client_module)
     code, summary, _, _, _, _ = _run_parked(
         canary, monkeypatch, tmp_path, "parked_round")
     assert code == 1 and summary["overall"] == "fail"
     assert summary["usage"]["server_report_status"] == "surfaced_consumption_sum"
+    assert summary["verdicts"]["usage_contract"] == "fail"
+
+
+def test_parked_unmarked_usage_fails_provenance(canary, monkeypatch, tmp_path):
+    """Round-1 review P2: usage whose values collide with NOTHING but lacks
+    the contract builder's ``estimated`` marker did not come from the
+    contract — the verdict must fail on provenance, not only on value
+    equality (a transformed server sum passes equality, never the marker)."""
+    original_loader = canary.load_client_module
+
+    def spy_loader(repo):
+        module = original_loader(repo)
+        client_mod = importlib.import_module(module.__name__ + ".parked.client")
+        original = client_mod._completion
+
+        def unmarked(result, model):
+            completion = original(result, model)
+            if result.get("text"):
+                completion.usage = __import__("types").SimpleNamespace(
+                    prompt_tokens=12345, completion_tokens=678, total_tokens=13023)
+            return completion
+
+        client_mod._completion = unmarked
+        return module
+
+    monkeypatch.setattr(canary, "load_client_module", spy_loader)
+    code, summary, _, _, _, _ = _run_parked(canary, monkeypatch, tmp_path, "parked_round")
+    assert code == 1 and summary["overall"] == "fail"
+    turns = summary["usage"]["turns"]
+    assert not any(t["surfaced_matches_server_reading"] for t in turns), \
+        "the injected values must NOT collide: only the marker can catch this"
+    assert all(not t["estimate_marked"] for t in turns)
+    assert summary["usage"]["server_report_status"] == "usage_provenance_unmarked"
     assert summary["verdicts"]["usage_contract"] == "fail"
 
 
@@ -530,8 +571,8 @@ def test_parked_turn1_only_surfaced_fails_contract(canary, monkeypatch, tmp_path
         canary, monkeypatch, tmp_path, "parked_usage_turn1_bad_turn2_rejected")
     assert code == 1 and summary["overall"] == "fail"
     turns = summary["usage"]["turns"]
-    assert turns[0]["engine_surfaced_usage"] is True
-    assert turns[1]["engine_surfaced_usage"] is False
+    assert turns[0]["surfaced_matches_server_reading"] is True
+    assert turns[1]["surfaced_matches_server_reading"] is False
     assert summary["usage"]["server_report_status"] == "surfaced_consumption_sum"
     assert summary["verdicts"]["usage_contract"] == "fail"
 
@@ -545,38 +586,73 @@ def test_parked_turn1_only_surfaced_fails_contract(canary, monkeypatch, tmp_path
     "parked_usage_malformed_scalar",
     "parked_usage_malformed_list",
 ))
-def test_parked_malformed_usage_suppressed_passes_contract(
+def test_parked_malformed_usage_never_enters_the_estimate(
         canary, monkeypatch, tmp_path, scenario):
-    """#102: malformed reports are suppressed like every other shape — the
-    engine never parses the breakdown, so no shape can leak onto completion.usage."""
+    """#102: malformed reports are ignored like every other shape — the
+    engine never parses the breakdown, so no shape can leak onto
+    completion.usage; the channel stays the adapter estimate."""
     code, summary, _, _, _, _ = _run_parked(canary, monkeypatch, tmp_path, scenario)
     assert code == 0 and summary["overall"] == "pass"
     turns = summary["usage"]["turns"]
-    assert all(t["server_reported"] and not t["engine_surfaced_usage"] for t in turns)
-    assert summary["usage"]["server_report_status"] == "suppressed"
+    assert all(t["server_reported"] and t["engine_surfaced_usage"]
+               and not t["surfaced_matches_server_reading"] for t in turns)
+    assert summary["usage"]["server_report_status"] == "estimated_usage"
     assert summary["verdicts"]["usage_contract"] == "pass"
 
 
 def test_parked_usage_verdict_decision_table(canary):
-    def turn(reported, surfaced):
-        return {"server_reported": reported, "engine_surfaced_usage": surfaced}
-    # reported and suppressed -> PASS
-    assert canary._usage_verdict([turn(True, False)]) == ("suppressed", "pass")
-    # reported and surfaced -> FAIL (anchor contamination channel open)
-    assert canary._usage_verdict([turn(True, True)]) == ("surfaced_consumption_sum", "fail")
-    # surfaced without any server report -> FAIL (invented)
-    assert canary._usage_verdict([turn(False, True)]) == ("invented_usage", "fail")
-    # nothing reported -> NOT OBSERVED (never a PASS)
-    assert canary._usage_verdict([turn(False, False)]) == ("unavailable", "inconclusive")
-    assert canary._usage_verdict([]) == ("unavailable", "inconclusive")
+    def turn(
+        reported: bool,
+        surfaced: bool,
+        collides: bool = False,
+        marked: object = True,
+        total: object = 1000,
+        local: object = 100,
+    ) -> dict[str, object]:
+        return {"server_reported": reported, "engine_surfaced_usage": surfaced,
+                "surfaced_matches_server_reading": collides, "estimate_marked": marked,
+                "surfaced_total": total if surfaced else None,
+                "local_estimate_tokens": local}
+    # estimate present, server reported, no collision -> PASS
+    assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
+    # surfaced bucket equal to a server reading -> FAIL (anchor contamination)
+    assert canary._usage_verdict([turn(True, True, True)]) == ("surfaced_consumption_sum", "fail")
+    # missing estimate channel -> contract regression FAIL
+    assert canary._usage_verdict([turn(True, False)]) == ("usage_channel_missing", "fail")
+    # usage NOT built by the contract builder (no estimated marker): values
+    # may be plausible and collide with nothing — provenance still fails
+    # (a transformed server sum passes equality checks but never the marker)
+    assert canary._usage_verdict([turn(True, True)]) == ("estimated_usage", "pass")
+    assert canary._usage_verdict([turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
+    # a TRUTHY non-boolean is not the contract's stamp (strict is True)
+    assert canary._usage_verdict([turn(True, True, marked=1)]) == ("usage_provenance_unmarked", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True), turn(True, True, marked=False)]) == ("usage_provenance_unmarked", "fail")
+    # marked but ARBITRARY: a surfaced total below the transcript the canary
+    # independently observed cannot come from pricing that transcript
+    assert canary._usage_verdict(
+        [turn(True, True, total=50, local=100)]) == ("estimate_below_observed_transcript", "fail")
+    # round-3 review P2: the floor FAILS CLOSED on shape anomalies — None,
+    # strings, NaN and bools must not silently pass as numeric totals
+    assert canary._usage_verdict(
+        [turn(True, True, total=None)]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total="50")]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=float("nan"))]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=True)]) == ("surfaced_total_not_numeric", "fail")
+    assert canary._usage_verdict(
+        [turn(True, True, total=1000, local="100")]) == ("surfaced_total_not_numeric", "fail")
+    # server never reported: estimate verified, contamination unexercised
+    assert canary._usage_verdict([turn(False, True)]) == ("estimated_no_server_report", "pass")
+    # degenerate run with no judged turns -> FAIL
+    assert canary._usage_verdict([]) == ("no_judged_turns", "fail")
     # any-turn breach poisons the whole run regardless of the other turn
     assert canary._usage_verdict(
-        [turn(True, True), turn(True, False)]) == ("surfaced_consumption_sum", "fail")
+        [turn(True, True, True), turn(True, True)]) == ("surfaced_consumption_sum", "fail")
     assert canary._usage_verdict(
-        [turn(True, False), turn(True, True)]) == ("surfaced_consumption_sum", "fail")
-    # invented outranks surfaced
-    assert canary._usage_verdict(
-        [turn(True, True), turn(False, True)]) == ("invented_usage", "fail")
+        [turn(True, True), turn(True, True, True)]) == ("surfaced_consumption_sum", "fail")
 
 
 def test_parked_cancel_verdict_distinguishes_race_from_failure(canary):

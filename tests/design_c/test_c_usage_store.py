@@ -588,7 +588,7 @@ def test_real_gateway_unbound_context_and_import_error_fail_closed_with_stale_en
         try:
             res = conv.run([{"role": "user", "content": "q"}], TOOLS, "m")
             assert res["text"] == "unbound-ok"
-            assert res["usage"] is None
+            assert res["usage"] is not None  # adapter-local estimate; frames stay out
         finally:
             conv.close()
 

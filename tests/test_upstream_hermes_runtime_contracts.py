@@ -680,10 +680,16 @@ def test_public_session_context_persists_model_deltas_and_rejects_bad_frames(
             clear_session_vars(tokens)
 
         telemetry = response.antigravity_usage_telemetry
-        # Issue #102: completion.usage stays None (Core's designed usage-less
-        # path); observed consumption lives only in scoped turn_consumption
-        # telemetry with the honest unverified scope.
-        assert response.usage is None
+        # Issue #102: SERVER-REPORTED readings never seed completion.usage;
+        # the channel carries only the adapter-local estimate of the text it
+        # sent and received.  Observed consumption lives only in scoped
+        # turn_consumption telemetry with the honest unverified scope.
+        assert response.usage is not None
+        # the fake server's reply text is f"reply-{used}"; only that estimate
+        # may appear as completion_tokens — never the frame reading itself
+        assert response.usage.completion_tokens == client_module.estimate_tokens(f"reply-{used}")
+        assert response.usage.completion_tokens != used
+        assert response.usage.prompt_tokens not in {100, 200, 50, 77}
         assert "server_consumption_semantics" not in telemetry
         assert telemetry["turn_consumption"] == {
             "source": "acp.session/update:usage_update",
@@ -732,9 +738,11 @@ def test_public_session_context_persists_model_deltas_and_rejects_bad_frames(
         clear_session_vars(tokens)
 
     # Issue #6 AC4-1: even with no Hermes session id (no usage-store row),
-    # the turn's observed consumption stays visible as scoped telemetry — but
-    # never as a fabricated completion.usage split.
-    assert response.usage is None
+    # the turn's observed consumption stays visible as scoped telemetry — and
+    # the usage channel carries only the adapter's own estimate, never the
+    # server's split.
+    assert response.usage is not None
+    assert response.usage.completion_tokens == client_module.estimate_tokens("reply-77")
     assert response.antigravity_usage_telemetry["turn_consumption"]["total_tokens"] == 77
     assert response.antigravity_usage_telemetry["context_occupancy"]["used"] == 77
     updated = json.loads(state_path.read_text(encoding="utf-8"))
@@ -980,28 +988,40 @@ def test_incident_usage_through_real_recording_path_poisons_gate(incident):
 @pytest.mark.parametrize("engine", ["replay", "parked"])
 def test_shipped_engines_never_poison_core_recording(incident, engine, monkeypatch, tmp_path):
     """GREEN (full path): both shipped engines, fed the exact incident
-    reports, produce completions that Core's REAL record_response_usage
-    treats as usage-less: no anchor is formed, preflight falls back to the
-    transcript estimate, and the compression gate never fires early."""
+    reports, produce completions whose usage channel is the adapter-local
+    estimate only: Core's REAL record_response_usage anchors at probe scale
+    (the text the engine actually sent), never at the wire's inflated
+    breakdown, and the compression gate never fires early.
+
+    (The harness records against a synthetic transcript the engine never saw;
+    in production the recorded transcript IS what the adapter pushed, so the
+    estimate prices it.  What is incident-invariant here is the ceiling: the
+    anchor can never reach wire scale, because the builder has no access to
+    server readings.)"""
     completion = (_replay_completion if engine == "replay" else _parked_completion)(
         incident, monkeypatch, tmp_path)
     messages = _incident_transcript(incident)
     agent = _core_agent()
     _record(agent, completion, messages)
-    assert agent._usage_anchor is None
-    rough = estimate_request_tokens_rough(messages, system_prompt="")
+    wire = _incident_wire(incident)
+    anchor = agent._usage_anchor
+    assert anchor is not None  # the estimate channel forms an anchor...
+    assert anchor["prompt_tokens"] < 1_000  # ...at probe scale only
+    nonzero_wire = {v for v in wire.values() if v}  # 0 is a placeholder, not a reading
+    assert anchor["prompt_tokens"] not in nonzero_wire
+    assert anchor["completion_tokens"] not in nonzero_wire
     preflight = _preflight_request_tokens(agent, messages, "")
-    assert preflight <= rough * 1.05  # the local estimate governs
+    assert preflight < 1_000  # anchored at probe scale, never the server's readings
     assert not agent.context_compressor.should_compress(preflight)
 
 
-def test_tainted_anchor_persists_through_real_usage_less_recording(monkeypatch, tmp_path):
+def test_tainted_anchor_is_replaced_by_estimated_usage_recording(monkeypatch, tmp_path):
     """Lifecycle (full path, documented operational consequence): an anchor
-    formed from a pre-#102 completion is NOT cleared by later usage-less
-    recordings — Core's real record_response_usage usage-less path never
-    touches it, so the gate keeps firing early until the transcript
-    fingerprint breaks or a verified-usage provider re-anchors the session.
-    A restart is not a reset: Core persists the anchor on the session row
+    formed from a pre-#102 contaminated completion is REPLACED by the next
+    recording from the estimated-usage channel — Core's real
+    record_response_usage re-anchors on every usable usage reading, and the
+    adapter estimate prices only adapter-observed text.  A restart is not a
+    reset: Core persists the anchor on the session row
     (model_config._usage_anchor) and restores it while the fingerprint
     matches. No silent DB rewrite is performed anywhere."""
     wire = _incident_wire("S4")
@@ -1010,16 +1030,17 @@ def test_tainted_anchor_persists_through_real_usage_less_recording(monkeypatch, 
     _record(agent, _legacy_completion(wire), messages)
     tainted = agent._usage_anchor
     assert tainted is not None
-    # Post-#102 steady state: the SHIPPED Replay engine's usage-less completion.
+    # Steady state: the SHIPPED Replay engine's estimated-usage completion.
     _record(agent, _replay_completion("S4", monkeypatch, tmp_path), messages)
-    assert agent._usage_anchor is tainted  # same object: never replaced
+    healed = agent._usage_anchor
+    assert healed is not tainted  # re-anchored by the estimate reading
+    assert healed["prompt_tokens"] < 1_000  # probe scale, never wire scale
     preflight = _preflight_request_tokens(agent, messages, "")
-    assert preflight >= wire["cachedReadTokens"]
-    assert agent.context_compressor.should_compress(preflight)  # still fires early
-    # Appending turns keeps the anchor matching (prefix fingerprint stable),
-    # so the inflation is not self-healing within the session.
+    assert preflight < wire["cachedReadTokens"]
+    assert not agent.context_compressor.should_compress(preflight)  # healed
+    # Appending turns keeps the anchor matching (prefix fingerprint stable).
     grown = messages + [{"role": "user", "content": "one more routine question"}]
-    assert anchored_context_tokens(grown, tainted) is not None
+    assert anchored_context_tokens(grown, healed) is not None
 
 
 def _preflight_agent(anchor):
@@ -1044,9 +1065,9 @@ def _core_compressor() -> ContextCompressor:
 
 
 def test_needed_compaction_still_fires_without_anchor_c1():
-    """C1 control: a GENUINELY large transcript with no anchor (the post-#102
-    steady state) still trips Core's compression gate — needed compaction is
-    not suppressed by completion.usage=None."""
+    """C1 control: a GENUINELY large transcript with no anchor still trips
+    Core's compression gate — needed compaction is not suppressed by a
+    missing usage reading."""
     big = [{"role": "user" if i % 2 == 0 else "assistant",
             "content": ("routine transcript body. " * 220) + str(i)}
            for i in range(700)]  # ~3.5MB chars -> ~800K tokens by rough estimate

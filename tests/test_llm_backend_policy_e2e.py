@@ -328,7 +328,9 @@ def test_backend_mode_identical_requests_use_distinct_fresh_sessions(
     assert first.choices[0].message.content == "backend answer: all clear."
     assert second.choices[0].message.content == "backend answer: all clear."
     assert first.model == "fake-model-a"
-    assert second.usage is None
+    # adapter-local estimate on every stateless request, never server readings
+    assert first.usage is not None
+    assert second.usage is not None
 
     issued = first.antigravity_usage_telemetry["native_session_id_hash"]
     assert issued
@@ -756,9 +758,10 @@ def test_mux_launch_detection_follows_the_packaging_bundle_list(
 
 
 def test_backend_mode_never_exposes_usage_and_shares_no_state(monkeypatch, tmp_path) -> None:
-    """Issue #102 (stateless llm_backend): every request surfaces completion.usage=None
-    regardless of what the server reports (plausible, inflated, or S4-shaped), with zero
-    cross-request state: no registry traffic, no gate state (removed), no durable states."""
+    """Issue #102 (stateless llm_backend): every request surfaces only the
+    adapter-local estimate in completion.usage regardless of what the server
+    reports (plausible, inflated, or S4-shaped), with zero cross-request state:
+    no registry traffic, no gate state (removed), no durable states."""
     script = tmp_path / "fake_backend_usage_server.py"
     counter_path = tmp_path / "backend_usage_counter"
     script.write_text(
@@ -836,7 +839,9 @@ for line in sys.stdin:
     msgs = [{"role": "user", "content": "summarize this note"}]
     for _ in range(5):
         r = backend_client.chat.completions.create(model="fake-model-a", messages=msgs, timeout=10)
-        assert r.usage is None
+        # adapter-local estimate only; never the server's reported figures
+        assert r.usage is not None
+        assert r.usage.total_tokens < 10_000
 
     assert counters == {"get": 0, "put": 0}
     state_file = tmp_path / "acp-conversation-state.json"

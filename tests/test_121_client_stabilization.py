@@ -289,7 +289,11 @@ def test_failover_replay_still_recovers_without_tool_activity(monkeypatch, tmp_p
     # telemetry and are never synthesized into completion.usage.  The failed
     # first attempt's frame (900000) must not leak into the surfaced turn's
     # occupancy or consumption either (docs/acp-usage-telemetry.md).
-    assert reply.usage is None
+    assert reply.usage is not None  # adapter-local estimate only
+    assert 900_000 not in {reply.usage.prompt_tokens,
+                           reply.usage.completion_tokens, reply.usage.total_tokens}
+    assert reply.usage.completion_tokens == sys.modules[
+        "antigravity_acp_121.client"].estimate_tokens("recovered")
     assert telemetry["status"] == "unavailable"
     consumption = telemetry["turn_consumption"]
     assert consumption["scope"] == "unverified_server_semantics"

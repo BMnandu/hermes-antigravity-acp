@@ -2,19 +2,26 @@
 
 The Replay engine (the parent package's flat modules) and the Parked-MCP
 engine (this subpackage) must treat server-reported usage with IDENTICAL
-rules.  Since issue #102 the contract is:
+rules.  The contract is:
 
-1. ``completion.usage`` is ALWAYS ``None``.  Hermes Core treats
-   ``completion.usage.prompt_tokens`` as the authoritative single-request
-   context occupancy (agent/usage_anchor.py, agent/turn_context_compaction.py).
-   The ACP ``session/prompt`` result ``usage`` is a per-turn CONSUMPTION sum
+1. ``completion.usage`` carries ONLY an adapter-local token ESTIMATE built by
+   :func:`estimated_completion_usage` — a CJK-aware count of the text this
+   adapter actually sent into the native session and received back from it.
+   It is labelled an estimate at every surface that consumes it; it is never
+   presented as a provider-measured reading.  Hermes Core treats
+   ``completion.usage.prompt_tokens`` as the single-request context occupancy
+   anchor (agent/usage_anchor.py, agent/turn_context_compaction.py), and the
+   adapter is the only party that sees the exact serialized prompt the native
+   session holds, so its estimate is the honest anchor — strictly better than
+   Core's chars//4 fallback, which under-counts CJK transcripts ~4x.
+   The issue #102 invariant survives in full force for SERVER-REPORTED data:
+   the ACP ``session/prompt`` result ``usage`` is a per-turn CONSUMPTION sum
    over the server's internal model calls — ``cachedReadTokens`` accumulates
    each internal hop's cached prefix and can exceed the durable transcript by
    an order of magnitude (2026-11-26 samples: 861,529 cache-read against a
-   ~57K transcript; 6.03M against ~140K).  No field on the current ACP surface
-   is a verified single-request occupancy reading, so nothing may seed
-   ``completion.usage``; ``None`` routes Core to its designed local-estimate
-   fallback and normal context compaction keeps working.
+   ~57K transcript; 6.03M against ~140K) — and NO server-reported reading may
+   ever appear in ``completion.usage``.  Only values derived from text this
+   adapter itself observed are eligible.
 2. ``usage_update`` frames are protocol-validated here (whole-frame validity)
    and captured ONLY as explicitly-scoped, ``is_billing_usage: False``
    provider telemetry (observations, turn sums, durable deltas).
@@ -38,6 +45,7 @@ policy.
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -94,8 +102,10 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
 
     Used for prompt-sizing bookkeeping (``ACPConversationState.native_tokens``
     resume deltas) and as the informational ``local_estimate_tokens`` reading
-    in the live canary report.  It is no longer a gate yardstick: the
-    magnitude gates that consumed it were retired with issue #102.
+    in the live canary report — where the canary floor check additionally
+    uses it as an INDEPENDENT yardstick: a surfaced estimate below the
+    transcript the canary itself observed cannot have priced that transcript.
+    (The magnitude gates that consumed it were retired with issue #102.)
     """
     total = 0
     for msg in messages:
@@ -113,6 +123,62 @@ def transcript_tokens(messages: list[dict[str, Any]]) -> int:
                     str(fn.get("arguments") or "")
                 )
     return total
+
+
+def estimated_completion_usage(prompt_tokens: int, completion_tokens: int,
+                               reasoning_tokens: int = 0) -> SimpleNamespace:
+    """Build the one ``completion.usage`` object shape both engines may return.
+
+    Every field is an adapter-local :func:`estimate_tokens` reading over text
+    this adapter itself sent or received — never a server-reported value
+    (module contract rule 1).  ``prompt_tokens`` is the adapter's estimate of
+    the full context the native session holds for this request;
+    ``completion_tokens`` is this turn's generated output (its
+    ``reasoning_tokens`` subset reported separately, OpenAI shape).  Cache
+    buckets stay absent: the adapter observes no cache accounting, and an
+    absent bucket is honest where a zero would be a claim.  ``estimated=True``
+    marks the provenance for any consumer that can check it; consumers that
+    cannot must treat these rows as estimates, not billing (docs).
+    """
+    prompt = max(0, int(prompt_tokens))
+    completion = max(0, int(completion_tokens))
+    reasoning = min(max(0, int(reasoning_tokens)), completion)
+    usage = SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        estimated=True,
+    )
+    if reasoning:
+        usage.completion_tokens_details = SimpleNamespace(reasoning_tokens=reasoning)
+    return usage
+
+
+# Hermes Core's flat per-image price for rough estimates when nothing has been
+# learned for the model@host (agent/image_token_cost.DEFAULT_IMAGE_TOKEN_COST).
+_DEFAULT_IMAGE_TOKEN_COST = 1500
+
+
+def image_estimate_tokens(count: int) -> int:
+    """Price image/video blocks for the occupancy estimate.
+
+    Text estimators cannot see image payloads, and Hermes Core treats a valid
+    ``prompt_tokens`` anchor as authoritative — bypassing its own rough
+    estimate that does price images.  Under-counting images would therefore
+    suppress needed compaction and poison Core's image-cost calibration with
+    the residual.  Price each block at Core's CURRENT per-image cost (the
+    learned value bound for the running turn, else the flat default) so the
+    adapter estimate and Core's rough estimate stay mutually consistent.
+    """
+    if count <= 0:
+        return 0
+    try:
+        from agent.image_token_cost import current_image_token_cost
+
+        cost = int(current_image_token_cost())
+    except Exception:  # noqa: BLE001 - standalone/test contexts have no Core
+        cost = _DEFAULT_IMAGE_TOKEN_COST
+    return count * max(0, cost)
 
 
 _CJK_RANGES = (

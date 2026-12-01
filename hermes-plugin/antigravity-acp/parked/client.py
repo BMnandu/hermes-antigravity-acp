@@ -97,11 +97,12 @@ def _completion(result: dict, model: str) -> SimpleNamespace:
                               reasoning_details=None)
     completion = SimpleNamespace(
         choices=[SimpleNamespace(message=message, finish_reason=result["finish_reason"])],
-        # Issue #102: completion.usage is ALWAYS None. The prompt-result breakdown is a
-        # per-turn consumption sum, never a verified single-request occupancy reading, and
-        # Core treats prompt_tokens as its occupancy anchor; None lets Hermes' own estimate
-        # stand (docs/acp-usage-telemetry.md).
-        usage=None, model=model)
+        # Adapter-local CJK-aware token estimate built by the shared contract
+        # (parked/usage_contract.py rule 1). Server-reported readings — the
+        # prompt-result consumption sum and usage_update frames (#102) — never
+        # enter this channel; Core's occupancy anchor and accounting consume
+        # only this adapter's own text estimate (docs/acp-usage-telemetry.md).
+        usage=result.get("usage"), model=model)
     # One honest observation channel (never billing): the latest usage_update frame readings, explicitly
     # labelled semantically-unverified per docs/acp-usage-telemetry.md — NOT a verified occupancy claim.
     obs = result.get("usage_observation")

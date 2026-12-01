@@ -925,8 +925,12 @@ def test_evidence_classes_are_separated_and_real_inference_stays_unexercised(
     assert evidence["class_c_model_list"]
     assert evidence["class_d_real_model_inference"] == []  # never conflated
     assert evidence["simulated_turn"]
-    # Truthful telemetry in a quota-free environment: usage None + unavailable.
-    assert getattr(completion, "usage", None) is None
+    # Truthful telemetry in a quota-free environment: the usage channel is
+    # the adapter-local estimate (never server figures) and the server-side
+    # telemetry stays unavailable.
+    usage = getattr(completion, "usage", None)
+    assert usage is not None
+    assert usage.total_tokens < 10_000  # estimate scale, not a server reading
     assert completion.antigravity_usage_telemetry["status"] == "unavailable"
     assert all(v is None for v in completion.antigravity_usage_telemetry["request_usage"].values())
 

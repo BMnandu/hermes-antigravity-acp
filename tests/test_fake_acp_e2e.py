@@ -670,9 +670,13 @@ def test_resumed_session_with_legacy_checkpoint_without_server_model_fails_expli
         raise AssertionError("resumed session with unknown model was not rejected")
 
 
-def test_resumed_session_with_mismatched_session_id_without_server_model_fails_explicitly(
+def test_ordinary_resume_with_mismatched_session_id_rebuilds_with_full_replay(
     monkeypatch, tmp_path
 ) -> None:
+    """Round-3 review P1: when session/resume names a DIFFERENT session on an
+    ordinary (non-strict) continuation, the delta must never be sent into that
+    unconfirmed context. The transport classifies the mismatch as a resume
+    miss and rebuilds with ONE full replay into a fresh session."""
     active_model = "fake-model-b-high"
     script, log_path = _write_fake_server(
         tmp_path,
@@ -701,17 +705,33 @@ def test_resumed_session_with_mismatched_session_id_without_server_model_fails_e
         args=[str(script), str(log_path)],
         cwd=str(tmp_path),
     )
-    try:
-        client.chat.completions.create(
-            model="fake-model-a",
-            messages=resumed_messages,
-            tools=tools,
-        )
-    except RuntimeError as exc:
-        assert "cannot determine the active model" in str(exc)
-        assert "refusing to claim" in str(exc)
-    else:
-        raise AssertionError("resumed session with mismatched state was not rejected")
+    completion = client.chat.completions.create(
+        model="fake-model-a",
+        messages=resumed_messages,
+        tools=tools,
+    )
+    assert completion.model == active_model
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert sum(1 for row in rows if row["method"] == "session/resume") == 1
+    prompts = [row for row in rows if row["method"] == "session/prompt"]
+    # The unconfirmed session never receives a prompt...
+    assert all(
+        (row["params"] or {}).get("sessionId") != "session-mismatch" for row in prompts
+    ), "delta was sent into a session the adapter never occupied"
+    # ...and the prompt that WAS sent is a full replay (it carries the first
+    # turn), not the continuation delta.
+    prompt_text = next(
+        (
+            part.get("text") or ""
+            for part in ((prompts[-1]["params"] or {}).get("prompt") or [])
+            if isinstance(part.get("text"), str)
+        ),
+        "",
+    )
+    assert "inspect" in prompt_text
+    # Two fresh sessions: the original plus the resume-miss rebuild.
+    assert sum(1 for row in rows if row["method"] == "session/new") == 2
 
 
 def test_unoffered_model_without_reported_default_fails_explicitly(
@@ -762,7 +782,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
         messages=[{"role": "user", "content": "hello"}],
     )
     assert normal.choices[0].message.content == "normal response"
-    assert normal.usage is None
+    assert normal.usage is not None  # adapter estimate, never server readings
     assert normal.antigravity_usage_telemetry["status"] == "unavailable"
     assert normal.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in normal.antigravity_usage_telemetry["request_usage"].values())
@@ -802,7 +822,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
     call = first.choices[0].message.tool_calls[0]
     assert call.id == "call-1"
     assert call.function.name == "read_state"
-    assert first.usage is None
+    assert first.usage is not None  # adapter estimate, never server readings
     assert first.antigravity_usage_telemetry["context_occupancy"] is None
 
     second_messages = [
@@ -838,7 +858,7 @@ def test_fake_subprocess_normal_tool_turn_and_native_resume(monkeypatch, tmp_pat
     # non-billing telemetry and are never synthesized into
     # completion.usage.  The occupancy reading stays available as
     # non-billing telemetry only.
-    assert second.usage is None
+    assert second.usage is not None  # adapter estimate, never server readings
     assert second.antigravity_usage_telemetry["request_usage"] == first.antigravity_usage_telemetry["request_usage"]
     consumption = second.antigravity_usage_telemetry["turn_consumption"]
     assert consumption["scope"] == "unverified_server_semantics"
@@ -2142,8 +2162,9 @@ def test_provider_through_mux_to_fake_server_owner_routing(monkeypatch, tmp_path
 def test_s4_shaped_prompt_usage_never_reaches_core_anchor_e2e(monkeypatch, tmp_path) -> None:
     """Issue #102 regression (production S4, Replay engine): one Hermes turn whose
     server reports inputTokens=0, cachedReadTokens=861,529 and output+thoughts=17,306
-    against a ~57K-token transcript must surface NO completion.usage — Core's
-    occupancy anchor stays None and Core's local estimate governs compression.
+    against a ~57K-token transcript must never seed completion.usage with the
+    server's figures — the channel carries only the adapter-local estimate at
+    transcript scale, so Core's occupancy anchor can never reach wire scale.
     The server's own figures stay visible only as explicitly scoped, non-billing
     telemetry (context_occupancy observation + turn_consumption sum).
     """
@@ -2209,7 +2230,11 @@ for line in sys.stdin:
         messages=[{"role": "user", "content": "hello"}],
     )
     # The occupancy anchor Core would trust: never seeded from consumption sums.
-    assert reply.usage is None
+    assert reply.usage is not None
+    # the estimate is adapter-scale; the fake's inflated frame readings
+    # (used/size) never surface in the occupancy anchor channel
+    assert reply.usage.total_tokens < 10_000
+    assert reply.usage.prompt_tokens not in {1_048_576, 900_000, 45_000, 1200}
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     occupancy = telemetry["context_occupancy"]

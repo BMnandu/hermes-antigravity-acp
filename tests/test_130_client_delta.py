@@ -236,12 +236,15 @@ def test_usage_update_is_non_billing_context_occupancy(monkeypatch, tmp_path, no
     else:
         content = reply.choices[0].message.content
         usage = reply.usage
-    # Issue #102: frames are never synthesized into completion.usage and never
-    # priced: usage stays None (Core's designed usage-less path).  The verdict
-    # gate that used to drop these frames for an identity without a behavioral
+    # Issue #102: SERVER-REPORTED frames are never synthesized into
+    # completion.usage: the channel carries only the adapter-local text
+    # estimate, at adapter scale — never the frame readings.  The verdict gate
+    # that used to drop these frames for an identity without a behavioral
     # verdict is retired; the structural lifecycle gates still apply and the
     # readings carry the honest unverified scope.
-    assert usage is None
+    assert usage is not None
+    assert usage.completion_tokens == sys.modules["antigravity_acp_130.client"].estimate_tokens("ok-130")
+    assert usage.total_tokens < 10_000
     assert content == "ok-130"
     assert "usage" not in content and "1048576" not in content
     telemetry = reply.antigravity_usage_telemetry
@@ -283,8 +286,8 @@ def test_consumption_accumulates_without_synthetic_split(
     monkeypatch, tmp_path, no_slash_env
 ) -> None:
     """Issue #102: observed consumption sums accumulate for ANY identity (the
-    behavioral-verdict gate is retired), but completion.usage stays None — the
-    fabricated prompt/completion split is gone."""
+    behavioral-verdict gate is retired), but completion.usage carries only the
+    adapter-local estimate — no server-derived prompt/completion split."""
     client = _load_client(
         monkeypatch, args=_fake_server(tmp_path, "usage-update-verified"), cwd=str(tmp_path)
     )
@@ -297,7 +300,8 @@ def test_consumption_accumulates_without_synthetic_split(
         model="antigravity-acp", messages=[{"role": "user", "content": "hi"}],
         timeout=10, stream=False,
     )
-    assert reply.usage is None  # no session/prompt result usage in this fake
+    assert reply.usage is not None  # adapter-local estimate, not server readings
+    assert reply.usage.completion_tokens == sys.modules["antigravity_acp_130.client"].estimate_tokens("ok-130")
     assert reply.choices[0].message.content == "ok-130"
     telemetry = reply.antigravity_usage_telemetry
     assert telemetry["turn_consumption"] == {
@@ -377,8 +381,9 @@ def test_session_sequence_counts_only_real_consumption(
 def test_prompt_result_usage_is_never_exposed(monkeypatch, tmp_path, stream, mode) -> None:
     # Issue #102: the prompt-result breakdown is a per-turn consumption sum,
     # never a verified single-request occupancy reading, so it may not seed
-    # completion.usage (Core's occupancy anchor) on ANY shape.  The plugin no
-    # longer parses the breakdown at all; the only surviving readings are the
+    # completion.usage (Core's occupancy anchor) on ANY shape — that channel
+    # carries only the adapter-local estimate.  The plugin no longer parses
+    # the breakdown at all; the only surviving server readings are the
     # explicitly-scoped occupancy/consumption telemetry.
     client = _load_client(monkeypatch, args=_fake_server(tmp_path, mode), cwd=str(tmp_path))
     reply = client.chat.completions.create(
@@ -386,7 +391,10 @@ def test_prompt_result_usage_is_never_exposed(monkeypatch, tmp_path, stream, mod
         timeout=10, stream=stream,
     )
     usage = reply[-1].usage if stream else reply.usage
-    assert usage is None
+    assert usage is not None
+    # Estimate scale only: the prompt-result breakdown (any shape) never
+    # seeds the occupancy anchor channel.
+    assert usage.total_tokens < 10_000
     telemetry = reply.antigravity_usage_telemetry
     assert all(value is None for value in telemetry["request_usage"].values())
     # Removal pin (issue #102): the breakdown parser that used to map these
@@ -421,7 +429,8 @@ def test_malformed_usage_updates_are_not_emitted(monkeypatch, tmp_path, no_slash
         model="antigravity-acp", messages=[{"role": "user", "content": "hi"}],
         timeout=10,
     )
-    assert reply.usage is None
+    assert reply.usage is not None  # adapter estimate survives; malformed frames do not
+    assert reply.usage.total_tokens < 10_000
     assert reply.choices[0].message.content == "malformed-only"
     assert reply.antigravity_usage_telemetry["context_occupancy"] is None
     assert all(value is None for value in reply.antigravity_usage_telemetry["request_usage"].values())
@@ -442,7 +451,7 @@ def test_sanitized_google_api_digest_stays_plain_text_no_retry_storm(monkeypatch
     )
     assert "high demand" in reply.choices[0].message.content
     assert counter.read_text(encoding="utf-8").count("spawn") == 1
-    assert reply.usage is None
+    assert reply.usage is not None
     assert reply.antigravity_usage_telemetry["status"] == "unavailable"
     assert reply.antigravity_usage_telemetry["context_occupancy"] is None
 

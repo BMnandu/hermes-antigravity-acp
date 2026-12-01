@@ -35,7 +35,7 @@ or emulates Google OAuth tokens.
 | Catalog (checked 2026-11-27) | Listed for Linux at 0.8.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
-| Usage | Both engines always return `completion.usage=None`; `/quota` is unavailable. |
+| Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
 
 ## 5-minute Quick Start (single account, credential-free)
 
@@ -188,14 +188,18 @@ Availability depends on the account, engine, and server. See
   reused by the next session with matching affinity and launch identity (120s TTL).
   Failed children are terminated; active and parked children have cleanup paths.
   Not daemonized services.
-- **Usage:** since v0.9.2, both engines always return `completion.usage=None`.
-  Prompt-result consumption is discarded; `usage_update` observations never populate
-  request usage buckets. Replay exposes non-billing `context_occupancy` and
-  `turn_consumption` and persists frame sums; Parked-MCP exposes unverified
-  `antigravity_usage_observations` without persisting those observations.
-  Core records no per-model usage rows; zero totals are not zero consumption.
-  Existing contaminated occupancy anchors can survive gateway restarts.
-  Billed tokens, context occupancy and consumption differ; `/quota` is unavailable.
+- **Usage:** both engines return only an adapter-local token estimate in
+  `completion.usage` — a CJK-aware count of the text the adapter itself sent
+  and received, never server-reported figures (issue #102 contamination stays
+  structurally impossible). Prompt-result consumption is discarded;
+  `usage_update` observations never populate request usage buckets. Replay
+  exposes non-billing `context_occupancy` and `turn_consumption` and persists
+  frame sums; Parked-MCP exposes unverified `antigravity_usage_observations`
+  without persisting those observations. Core records the estimates as ordinary
+  per-model usage rows; they are estimates, not billing. A contaminated
+  occupancy anchor from a pre-#102 release is replaced by the next recorded
+  turn. Billed tokens, context occupancy and consumption differ; `/quota` is
+  unavailable.
 
 See [data and permissions](docs/data-and-permissions.md) and
 [usage telemetry](docs/acp-usage-telemetry.md) for exact contracts.

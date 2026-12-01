@@ -38,7 +38,12 @@ from typing import Any, TypeGuard
 
 from ._hermes_seam import get_runtime_session_env
 from .acp_connection import AcpConnection, AcpError
-from .usage_contract import usage_update_valid
+from .usage_contract import (
+    estimate_tokens,
+    estimated_completion_usage,
+    image_estimate_tokens,
+    usage_update_valid,
+)
 from .usage_store import record_in_turn_usage_delta
 from .matcher import (
     TurnView,
@@ -109,16 +114,18 @@ def degenerate(text: str) -> bool:
     return bool(stripped) and len(stripped) <= 8 and all(unicodedata.category(c).startswith("P") for c in stripped)
 
 
-# ---- usage semantics (issue #102 contract; docs/acp-usage-telemetry.md) ------------------------------------
+# ---- usage semantics (shared contract; docs/acp-usage-telemetry.md) -----------------------------------------
 # ACP ``usage_update`` frames carry per-model-call consumption DELTA observations (``used``/``size``) whose
 # server semantics are NOT verified — the canonical doc is explicit that ``used`` is not cumulative context
 # occupancy and never billing. Reporting them as ``prompt_tokens`` makes every Hermes reader integrate
 # frame snapshots as consumption (issue #6 class; #194 chain audit: 25.39M "tokens" that were a frame
 # integral), so they are exposed ONLY as an explicitly unverified observation channel.
-# ``completion.usage`` is ALWAYS None: the ``session/prompt`` result breakdown is a per-turn consumption
-# sum, never a verified single-request occupancy reading, and Core treats prompt_tokens as its occupancy
-# anchor. Core's local-estimate fallback governs compression. The magnitude gates that used to police the
-# breakdown (8x growth #87, window cap #99) and their baselines/limit tracking were retired with #102.
+# ``completion.usage`` carries ONLY this adapter's own CJK-aware text estimate (built through
+# ``usage_contract.estimated_completion_usage``); NO server-reported reading — neither ``usage_update``
+# frames nor the ``session/prompt`` result breakdown (a per-turn consumption sum; #102) — may ever enter it.
+# The magnitude gates that used to police the breakdown (8x growth #87, window cap #99) and their
+# baselines/limit tracking were retired with #102 and stay retired: the estimate needs no gate because it
+# is derived from text this adapter observed, bounded by what it sent.
 _CONTEXT_OBSERVATION_SOURCE = "acp.session/update:usage_update"
 _USAGE_OBSERVATION_SEMANTICS = ("usage_update.used is per-model-call consumption delta, not billing usage "
                                 "and not verified cumulative context occupancy; size is the context window")
@@ -736,6 +743,12 @@ class Conversation:
         self.owner_token: threading.Event | None = None
         self.text: list[str] = []
         self.reasoning: list[str] = []
+        # Adapter-local usage estimate (usage_contract rule 1): estimated tokens of
+        # text sent INTO the current native session, and estimated tokens the server
+        # has GENERATED in it.  Never server-reported readings; reset on _retire
+        # because a new generation starts with an empty server context.
+        self._sent_est = 0
+        self._gen_output_est = 0
         self.occupancy: dict[str, int | float] | None = None  # usage_update used/size: occupancy reading, never billing
         self.frame_usage: dict[str, int] | None = None  # usage_update token fields: telemetry only
         self.images = _Images()  # image numbering of the current ACP session
@@ -817,7 +830,18 @@ class Conversation:
                 if self.server is not None:
                     self.server.clear_completed(preserve_parked=True)
                 for call in self.handed:
-                    call.answer(*tool_answer(decision.tool_results.get(call.id, ""), self._seen_sys_msgs))
+                    answer_text, answer_images = tool_answer(
+                        decision.tool_results.get(call.id, ""), self._seen_sys_msgs
+                    )
+                    # The tool result (text AND images) enters the server
+                    # context here; _start_prompt is not called on this
+                    # branch, so images must be priced at this point too
+                    # (round-2 review P1).
+                    self._sent_est += (
+                        estimate_tokens(answer_text)
+                        + image_estimate_tokens(len(answer_images or ()))
+                    )
+                    call.answer(answer_text, answer_images)
                 self.handed = []
                 self.last_activity = time.monotonic()
                 self.text, self.reasoning = [], []
@@ -1021,6 +1045,16 @@ class Conversation:
         assert session is not None
         if self.server is not None:
             self.server.clear_completed()
+        # Sent-context estimate for completion.usage (contract rule 1): text
+        # blocks plus image blocks priced at Core's current per-image cost —
+        # a valid anchor makes Core skip its own image-aware rough estimate,
+        # so under-counting images here would suppress needed compaction.
+        self._sent_est += sum(
+            estimate_tokens(str(b.get("text") or "")) for b in blocks if isinstance(b, dict)
+        )
+        self._sent_est += image_estimate_tokens(
+            sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
+        )
         self.text, self.reasoning = [], []
         self.occupancy, self.frame_usage = None, None
         self.last_activity = time.monotonic()
@@ -1039,6 +1073,7 @@ class Conversation:
         session, server, thread = self.session, self.server, self.prompt_thread
         self.session, self.server, self.prompt_thread = None, None, None
         self.gen += 1
+        self._sent_est = self._gen_output_est = 0  # a fresh native session starts with empty server context
         self.retire_reason = reason
         self.handed = []
         self.guard, self.guard_refusals = set(), 0
@@ -1074,9 +1109,31 @@ class Conversation:
             call.answer("session retired", is_error=True)  # straggler from a retired session (M1)
             return
         if (call.name, canonical_args(call.arguments)) in self.guard:
-            self.guard_refusals += 1
+            refusals = 0
+            with self.lock:
+                # Re-check generation under the lock (round-2 review P2):
+                # _retire may have advanced gen and reset the counters
+                # between the fast-path check and this acquisition — a stale
+                # callback must not charge or increment the NEW session.
+                stale = gen != self.gen
+                if not stale:
+                    self.guard_refusals += 1
+                    refusals = self.guard_refusals
+                    # The server GENERATED this call and will see the
+                    # GUARD_TEXT tool result: both occupy the native context
+                    # even though the adapter never hands the call to Hermes.
+                    # Charge them to the turn's output estimate so later
+                    # resumes do not under-count.
+                    self._gen_output_est += (
+                        estimate_tokens(str(call.name or ""))
+                        + estimate_tokens(canonical_args(call.arguments))
+                        + estimate_tokens(GUARD_TEXT)
+                    )
+            if stale:
+                call.answer("session retired", is_error=True)
+                return
             call.answer(GUARD_TEXT, is_error=True)  # replay guard: never handed to Hermes twice
-            if self.guard_refusals >= 2:
+            if refusals >= 2:
                 self.events.put((gen, "guard-loop", None))
             return
         self.last_activity = time.monotonic()
@@ -1092,8 +1149,9 @@ class Conversation:
     # ---- waiting ---------------------------------------------------------------------------------------------
 
     def _observe_usage_frame(self, u: dict[str, Any]) -> None:
-        # Frames feed the OCCUPANCY and telemetry channels only; since issue #102
-        # nothing feeds ``completion.usage`` (Core's occupancy anchor stays None).
+        # Frames feed the OCCUPANCY and telemetry channels only; server-reported
+        # readings never feed ``completion.usage`` (usage_contract rule 1 — that
+        # channel carries only this adapter's own text estimate).
         if usage_update_valid(u):
             occ: dict[str, int | float] = dict(self.occupancy or {})
             for key in ("used", "size"):
@@ -1209,6 +1267,26 @@ class Conversation:
         self._flush_usage(retired_usage)
         return exc
 
+    def _turn_usage(self, calls: list[Any]) -> Any:  # lock held
+        """Adapter-local usage estimate for the turn being returned (contract rule 1).
+
+        ``prompt_tokens`` = everything this adapter has sent into the current
+        native session plus everything the server has generated in it;
+        ``completion_tokens`` = this turn's text + reasoning + handed-out tool
+        calls.  Server-reported readings are never consulted here — the
+        estimate is built solely from text this adapter observed.
+        """
+        reasoning_est = estimate_tokens("".join(self.reasoning))
+        output_est = estimate_tokens("".join(self.text)) + reasoning_est
+        for call in calls:
+            output_est += (estimate_tokens(str(getattr(call, "name", "") or ""))
+                           + estimate_tokens(canonical_args(getattr(call, "arguments", None))))
+        usage = estimated_completion_usage(
+            self._sent_est + self._gen_output_est, output_est, reasoning_est
+        )
+        self._gen_output_est += output_est  # the server keeps this output in context for later turns
+        return usage
+
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
         while True:
             if token.is_set():
@@ -1268,13 +1346,14 @@ class Conversation:
                         continue  # retired/cancelled meanwhile: the loop top raises
                     self.handed = calls
                     self.view = view_after(messages, handed_out=tuple(c.id for c in calls), live=True)
+                    turn_usage = self._turn_usage(calls)
                     if self.stateless:
                         retired_usage = self._retire("stateless-handout")  # children continue through replay (component 9)
                     elif self.terminal_tools and all(c.name in self.terminal_tools for c in calls):
                         retired_usage = self._retire("terminal-handout")  # caller ends on this tool (e.g. SubagentHandback)
                 self._flush_usage(retired_usage)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": calls,
-                        "finish_reason": "tool_calls", "usage": None,
+                        "finish_reason": "tool_calls", "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "end":
                 self._drain_updates(gen)
@@ -1287,31 +1366,39 @@ class Conversation:
                     if not self.nudged and payload.stop_reason == "end_turn" and degenerate(reply):
                         self.nudged = True
                         logger.info("acp-mcp: degenerate final reply (%d chars); asking once more", len(reply))
+                        # The degenerate reply AND that attempt's reasoning stay
+                        # in the server context: charge both before the nudge's
+                        # _start_prompt resets the turn text.
+                        self._gen_output_est += (
+                            estimate_tokens(reply) + estimate_tokens("".join(self.reasoning))
+                        )
                         self._start_prompt(gen, [{"type": "text", "text": NUDGE_TEXT.format(reply=reply.strip())}])
                         continue
                     self.guard, self.guard_refusals = set(), 0
                     self.view = view_after(messages)
                     if self.server is not None:
                         self.server.clear_completed()
-                    # Issue #102: ``completion.usage`` is always None. The prompt-result
-                    # breakdown is a per-turn consumption sum, never a verified
-                    # single-request occupancy reading, and Core treats prompt_tokens as
-                    # its occupancy anchor; Core's local-estimate fallback governs
-                    # compression. The breakdown stays visible only in the raw prompt
-                    # result (frames) for the live canary's telemetry report.
+                    # completion.usage carries the adapter-local estimate
+                    # (usage_contract rule 1); the prompt-result breakdown is a
+                    # per-turn consumption sum and never enters it. The
+                    # breakdown stays visible only in the raw prompt result
+                    # (frames) for the live canary's telemetry report.
+                    turn_usage = self._turn_usage([])
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": [],
-                        "finish_reason": payload.finish_reason, "usage": None,
+                        "finish_reason": payload.finish_reason, "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "guard-loop":
                 self._drain_updates(gen)
                 retired_usage = []
+                turn_usage = None
                 with self.lock:
                     if self.gen == gen:
+                        turn_usage = self._turn_usage([])  # before _retire resets the accumulators
                         retired_usage = self._retire("guard-loop")
                     self.view = replace(view_after(messages), retired=True)
                 self._flush_usage(retired_usage)
                 return {"text": GUARD_LOOP_TEXT, "reasoning": "", "tool_calls": [], "finish_reason": "stop",
-                        "usage": None,
+                        "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "foreign":
                 raise self._fail(gen, "native-tool", ProviderError("agy attempted a native tool; session cancelled"),
