@@ -322,6 +322,25 @@ _AUTH_RE = re.compile(
     r"(?:access|refresh|id)?\s*token\s+(?:expired|revoked|invalid))",
     re.IGNORECASE,
 )
+_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?:"
+    r"\b(?:unsupported|unknown|unavailable|disallowed)[_ -]+model\b"
+    r"|\bmodel(?:[_ -]+(?:id|name))?(?:\s+['\"`]?[A-Za-z0-9._:-]+['\"`]?)?\s+(?:is\s+)?"
+    r"(?:not\s+(?:supported|available|found|offered|allowed|enabled|accessible)"
+    r"|unsupported|unavailable|unknown|does\s+not\s+exist)\b"
+    r"|\b(?:does not|doesn't)\s+(?:support|offer)\s+(?:requested\s+)?model\b"
+    r"|\bmodel[_ -](?:not[_ -]found|unavailable|unsupported)\b"
+    r"|\bprovider\s+model-unsupported\s+failure\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _mux_model_env_value(model: str | None) -> str:
+    value = str(model or "").strip()
+    if not value or value in ("antigravity-acp", "antigravity-acp-mcp"):
+        return ""
+    return value
 # glog/absl severity header observed on the official server's stderr:
 #   [IWEF]mmdd hh:mm:ss.uuuuuu threadid file:line] msg
 # An I-prefixed line is vendor INFO-severity diagnostics (plan dumps, billing
@@ -537,7 +556,11 @@ def _is_failover_error(exc: BaseException) -> bool:
         # for unrelated (non-early-exit) errors.
         return exc.acp_retry_class in _FAILOVER_RETRY_CLASSES
     text = str(exc)
-    return bool(_RATE_LIMIT_RE.search(text) or _AUTH_RE.search(text))
+    return bool(
+        _RATE_LIMIT_RE.search(text)
+        or _AUTH_RE.search(text)
+        or _MODEL_UNSUPPORTED_RE.search(text)
+    )
 
 
 # In-band digests (mux-synthesized or client-suppressed) exhaust the quota
@@ -3757,7 +3780,7 @@ _WARM_POOL_MAX_PER_KEY = 4
 _warm_pool_lock = threading.Lock()
 # key: (command, args tuple, cwd, affinity key) -> list of parked entries.
 # entry: {proc, inbox, stderr_tail, stderr_reader, next_id, idle_since, key}
-_warm_pool: dict[tuple[str, tuple[str, ...], str, str], list[dict[str, Any]]] = {}
+_warm_pool: dict[tuple[str, tuple[str, ...], str, str, str], list[dict[str, Any]]] = {}
 _warm_pool_atexit_armed = False
 
 
@@ -4034,7 +4057,7 @@ class AntigravityACPClient:
         self._terminate_process(proc, graceful_stdin=True)
 
     def _warm_acquire(
-        self, affinity_key: str, resume_session_id: str
+        self, affinity_key: str, resume_session_id: str, *, model: str = ""
     ) -> dict[str, Any] | None:
         """Pop a live parked process with this launch identity, if any.
 
@@ -4044,7 +4067,14 @@ class AntigravityACPClient:
         """
         if resume_session_id:
             return None
-        key = (self._acp_command, tuple(self._acp_args), self._acp_cwd, affinity_key)
+        norm_model = _mux_model_env_value(model)
+        key = (
+            self._acp_command,
+            tuple(self._acp_args),
+            self._acp_cwd,
+            affinity_key,
+            norm_model,
+        )
         now = time.monotonic()
         chosen: dict[str, Any] | None = None
         victims: list[dict[str, Any]] = []
@@ -4864,6 +4894,7 @@ class AntigravityACPClient:
         affinity_key: str = "",
         pin_affinity: bool = False,
         session_id: str = "",
+        model: str | None = None,
     ) -> subprocess.Popen[str]:
         child_env = _build_subprocess_env()
         child_env.pop("ACP_MUX_SESSION_ID", None)
@@ -4871,6 +4902,9 @@ class AntigravityACPClient:
             child_env["ACP_MUX_AFFINITY"] = affinity_key
         if session_id:
             child_env["ACP_MUX_SESSION_ID"] = session_id
+        norm_model = _mux_model_env_value(model)
+        if norm_model:
+            child_env["ACP_MUX_MODEL"] = norm_model
         # The native session-store GC deletes bundles that no continuation
         # checkpoint protects; until the full native session lifetime contract
         # lands (issue #3 follow-up) it is opt-in only.  Ownership-record
@@ -5018,6 +5052,7 @@ class AntigravityACPClient:
         allow_file_requests: bool = True,
         affinity_key: str = "",
         resume_session_id: str = "",
+        model: str | None = None,
         activity_stats_out: dict[str, Any] | None = None,
         strict_same_session: bool = False,
     ) -> Iterator[tuple[dict[str, Any], Callable[..., Any], dict[str, Any]]]:
@@ -5030,13 +5065,17 @@ class AntigravityACPClient:
         def _cancelled() -> bool:
             return self._cancel_epoch != cancel_epoch
 
-        entry = self._warm_acquire(affinity_key, resume_session_id)
+        norm_model = _mux_model_env_value(model)
+        entry = self._warm_acquire(
+            affinity_key, resume_session_id, model=norm_model
+        )
         fresh = entry is None
         if fresh:
             proc = self._spawn(
                 affinity_key=affinity_key,
                 pin_affinity=bool(resume_session_id),
                 session_id=resume_session_id,
+                model=norm_model,
             )
             inbox = queue.Queue()
             stderr_tail = deque(maxlen=40)
@@ -5077,6 +5116,7 @@ class AntigravityACPClient:
                     tuple(self._acp_args),
                     self._acp_cwd,
                     affinity_key,
+                    norm_model,
                 ),
             }
         proc = entry["proc"]
@@ -5949,6 +5989,7 @@ class AntigravityACPClient:
             timeout_seconds,
             affinity_key=affinity_key,
             resume_session_id=resume_session_id,
+            model=requested_model,
             activity_stats_out=activity_out,
             strict_same_session=strict_same_session,
         ) as (session, request, activity_stats):

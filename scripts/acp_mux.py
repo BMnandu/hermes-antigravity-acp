@@ -46,6 +46,10 @@ Environment:
                           ACP continuation-state TTL (24 hours)
   ACP_MUX_AFFINITY_MAX_ENTRIES  affinity assignment cap; defaults to the ACP
                           continuation-state cap (512)
+  ACP_MUX_MODEL           optional requested model id; when set, _pick_account()
+                          pre-filters healthy lanes by learned per-account
+                          capabilities in acp-mux-state.json before applying the
+                          registry strategy
   ACP_MUX_SESSION_GC      set to 1 to run the destructive native session-store
                           GC once at bind time.  Set to dry-run to log a
                           read-only inventory summary (counts and byte totals
@@ -396,6 +400,18 @@ _AUTH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?:"
+    r"\b(?:unsupported|unknown|invalid|unavailable|disallowed)[_ -]+model\b"
+    r"|\bmodel(?:[_ -]+(?:id|name))?(?:\s+['\"`]?[A-Za-z0-9._:-]+['\"`]?)?\s+(?:is\s+)?"
+    r"(?:not\s+(?:supported|available|found|offered|allowed|enabled|accessible)"
+    r"|unsupported|unavailable|unknown|invalid|does\s+not\s+exist)\b"
+    r"|\b(?:does not|doesn't)\s+(?:support|offer)\s+(?:requested\s+)?model\b"
+    r"|\bmodel[_ -](?:not[_ -]found|unavailable|unsupported|invalid)\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _log(msg: str) -> None:
     try:
@@ -597,9 +613,10 @@ def _empty_state() -> dict:
     return {"version": 1, "cursor": {}, "accounts": {}, "affinities": {}}
 
 
-def _load_state_unlocked() -> dict:
+def _load_state_unlocked(state_path: str | None = None) -> dict:
+    path = STATE_PATH if state_path is None else state_path
     try:
-        with open(STATE_PATH, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         if not isinstance(data, dict):
             return _empty_state()
@@ -617,15 +634,16 @@ def _load_state_unlocked() -> dict:
     }
 
 
-def _save_state_unlocked(state: dict) -> bool:
-    tmp = STATE_PATH + f".tmp.{os.getpid()}"
+def _save_state_unlocked(state: dict, state_path: str | None = None) -> bool:
+    path = STATE_PATH if state_path is None else state_path
+    tmp = path + f".tmp.{os.getpid()}"
     try:
-        directory = os.path.dirname(STATE_PATH)
+        directory = os.path.dirname(path)
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(state, fh, sort_keys=True)
-        os.replace(tmp, STATE_PATH)
+        os.replace(tmp, path)
         return True
     except OSError:
         try:
@@ -897,10 +915,11 @@ def _session_gc_lock_probe() -> Iterator[str]:
 # keeps its lane protected rather than exposed.
 
 
-def _lane_lease_path(home: str, label: str) -> str:
+def _lane_lease_path(home: str, label: str, state_path: str | None = None) -> str:
     normalized = os.path.abspath(os.path.expanduser(str(home)))
     digest = _lane_fingerprint(normalized, str(label))
-    return os.path.join(STATE_PATH + ".leases", digest + ".lease")
+    base_state = STATE_PATH if state_path is None else state_path
+    return os.path.join(base_state + ".leases", digest + ".lease")
 
 
 def _lane_lease_state(home: str, label: str, *, now: float) -> str:
@@ -1061,10 +1080,10 @@ class _LaneLease:
     can apply the grace window.
     """
 
-    def __init__(self, home: str, label: str) -> None:
+    def __init__(self, home: str, label: str, *, state_path: str | None = None) -> None:
         if fcntl is None or not hasattr(os, "O_NOFOLLOW"):
             raise OSError("flock is not supported on this platform")
-        self._path = _lane_lease_path(home, label)
+        self._path = _lane_lease_path(home, label, state_path=state_path)
         self._fd = -1
         directory = os.path.dirname(self._path)
         try:
@@ -2542,9 +2561,9 @@ def run_inventory(env: Mapping[str, str] | None = None) -> int:
 
 
 @contextmanager
-def _state_lock() -> Iterator[None]:
+def _state_lock(state_path: str | None = None) -> Iterator[None]:
     """Serialize cursor/health updates across concurrent mux processes on POSIX."""
-    lock_path = STATE_PATH + ".lock"
+    lock_path = (STATE_PATH if state_path is None else state_path) + ".lock"
     directory = os.path.dirname(lock_path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -2561,6 +2580,142 @@ def _state_lock() -> Iterator[None]:
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
+
+
+def _iter_model_option_values(entries: object) -> list[str]:
+    out: list[str] = []
+    if not isinstance(entries, list):
+        return out
+    for item in entries:
+        if not isinstance(item, dict) or item.get("disabled") is True:
+            continue
+        if isinstance(item.get("options"), list):
+            out.extend(_iter_model_option_values(item["options"]))
+        raw_val = item.get("value")
+        if isinstance(raw_val, str) and raw_val.strip():
+            out.append(raw_val.strip())
+    return out
+
+
+def _extract_session_models(container: object) -> list[str] | None:
+    """Extract offered model IDs from an ACP configOptions/models payload.
+
+    Returns ``None`` when the payload contains no model-capability surface so
+    unrelated responses never overwrite a learned cache.
+    """
+    if not isinstance(container, dict):
+        return None
+    collected: list[str] = []
+    config_options = container.get("configOptions")
+    if isinstance(config_options, list):
+        for opt in config_options:
+            if not isinstance(opt, dict):
+                continue
+            if opt.get("category") != "model" and opt.get("id") != "model":
+                continue
+            collected.extend(_iter_model_option_values(opt.get("options")))
+            collected.extend(_iter_model_option_values(opt.get("groups")))
+    models_obj = container.get("models")
+    if isinstance(models_obj, dict):
+        available = models_obj.get("availableModels")
+        if isinstance(available, list):
+            for entry in available:
+                if not isinstance(entry, dict) or entry.get("disabled") is True:
+                    continue
+                mid = entry.get("modelId")
+                if isinstance(mid, str) and mid.strip():
+                    collected.append(mid.strip())
+    deduped = list(dict.fromkeys(collected))
+    return deduped if deduped else None
+
+
+def _record_account_models(
+    home: str,
+    label: str,
+    models: list[str],
+    *,
+    now: float | None = None,
+    state_path: str | None = None,
+) -> None:
+    """Persist observed model capabilities for one lane under the state lock."""
+    cleaned = list(
+        dict.fromkeys(
+            str(m).strip() for m in models if isinstance(m, str) and str(m).strip()
+        )
+    )
+    if not cleaned:
+        return
+    ts = time.time() if now is None else float(now)
+    key = f"{label}\t{home}"
+    with _state_lock(state_path):
+        state = _load_state_unlocked(state_path)
+        accounts = state["accounts"]
+        current = accounts.get(key)
+        record = dict(current) if isinstance(current, dict) else {}
+        record.setdefault("label", label)
+        record.setdefault("home", home)
+        record["models"] = cleaned
+        record["models_observed_at"] = ts
+        record.pop("excluded_models", None)
+        accounts[key] = record
+        _save_state_unlocked(state, state_path)
+
+
+def _extract_unsupported_model_id(detail: str) -> str:
+    match = re.search(
+        r"\bmodel(?:[_ -]+(?:id|name))?\s+['\"`]([A-Za-z0-9._:/+-]+)['\"`]",
+        detail,
+        re.IGNORECASE,
+    )
+    return match.group(1).strip() if match else ""
+
+
+def _evict_account_model(
+    home: str,
+    label: str,
+    model_id: str,
+    *,
+    detail: str = "",
+    now: float | None = None,
+    state_path: str | None = None,
+) -> bool:
+    """Invalidate one unsupported model from a lane's cache without quarantining."""
+    target = str(model_id or "").strip() or _extract_unsupported_model_id(detail)
+    if not target:
+        return False
+    ts = time.time() if now is None else float(now)
+    key = f"{label}\t{home}"
+    with _state_lock(state_path):
+        state = _load_state_unlocked(state_path)
+        accounts = state["accounts"]
+        current = accounts.get(key)
+        record = dict(current) if isinstance(current, dict) else {}
+        record.setdefault("label", label)
+        record.setdefault("home", home)
+        if isinstance(record.get("models"), list):
+            record["models"] = [
+                str(m).strip()
+                for m in record["models"]
+                if isinstance(m, str) and str(m).strip() and str(m).strip() != target
+            ]
+        raw_excluded = record.get("excluded_models")
+        excluded = (
+            [
+                str(m).strip()
+                for m in raw_excluded
+                if isinstance(m, str) and str(m).strip()
+            ]
+            if isinstance(raw_excluded, list)
+            else []
+        )
+        if target not in excluded:
+            excluded.append(target)
+        record["excluded_models"] = excluded
+        record["models_observed_at"] = ts
+        accounts[key] = record
+        _save_state_unlocked(state, state_path)
+    _log(f"model-cache-evict {label}: model={target} reason=model-unsupported")
+    return True
 
 
 def _cooldown_for(kind: str) -> float:
@@ -2591,7 +2746,8 @@ def _mark_failure(home: str, label: str, kind: str, detail: str = "") -> None:
             float(current.get("cooldown_until", 0) or 0),
             now + _cooldown_for(kind),
         )
-        accounts[key] = {
+        updated = dict(current)
+        updated.update({
             "label": label,
             "home": home,
             "reason": kind,
@@ -2599,7 +2755,8 @@ def _mark_failure(home: str, label: str, kind: str, detail: str = "") -> None:
             "last_failure_at": now,
             "failures": int(current.get("failures", 0) or 0) + 1,
             "detail": _redact(detail),
-        }
+        })
+        accounts[key] = updated
         _save_state_unlocked(state)
     _log(f"quarantine {label}: {kind} until={int(cooldown_until)}")
 
@@ -2616,6 +2773,7 @@ def _pick_account(
     now: float | None = None,
     affinity: str | None = None,
     pin_affinity: bool = False,
+    model: str | None = None,
 ) -> tuple[str, str, str]:
     """Balance new affinity assignments while preserving resumable session pins."""
     entries, meta, problem = _load_registry_data()
@@ -2632,6 +2790,7 @@ def _pick_account(
     now = time.time() if now is None else now
     affinity_key = str(affinity or "").strip()
     affinity_digest = _affinity_digest(affinity_key) if affinity_key else ""
+    model_key = str(model or "").strip()
     rows = []
     for index, entry in enumerate(entries):
         raw_home = entry.get("home")
@@ -2653,6 +2812,17 @@ def _pick_account(
     if not rows:
         return "", "", "registry-invalid"
 
+    def _finite_stamp(value: object) -> float:
+        # A hand-edited or half-written record must never poison the ordering
+        # (NaN keys are unordered).
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            return float(value)
+        return 0.0
+
     with _state_lock():
         state = _load_state_unlocked()
         health = state["accounts"]
@@ -2660,23 +2830,91 @@ def _pick_account(
         affinities = state["affinities"]
         _prune_affinity_assignments(affinities, now)
 
-        def healthy_row(account_key: object) -> tuple[int, int, str, str, str] | None:
+        def is_healthy(account_key: object) -> bool:
             if not isinstance(account_key, str):
-                return None
-            row = next((item for item in rows if item[4] == account_key), None)
-            if row is None:
-                return None
+                return False
             record = health.get(account_key)
             record = record if isinstance(record, dict) else {}
             until = record.get("cooldown_until", 0)
             until = float(until) if isinstance(until, (int, float)) else 0.0
-            return row if until <= now else None
+            return until <= now
+
+        def cap_info(account_key: str) -> tuple[bool, int, bool, bool, float, bool]:
+            """Return (has_cache, cap_count, supports_model, is_excluded, observed_at, known_unsupported)."""
+            record = health.get(account_key)
+            record = record if isinstance(record, dict) else {}
+            raw_models = record.get("models")
+            has_cache = isinstance(raw_models, list)
+            cached = (
+                [
+                    str(m).strip()
+                    for m in raw_models
+                    if isinstance(m, str) and str(m).strip()
+                ]
+                if has_cache
+                else []
+            )
+            raw_excluded = record.get("excluded_models")
+            excluded = (
+                {
+                    str(m).strip()
+                    for m in raw_excluded
+                    if isinstance(m, str) and str(m).strip()
+                }
+                if isinstance(raw_excluded, list)
+                else set()
+            )
+            is_excluded = bool(model_key and model_key in excluded)
+            supports = (not model_key) or (
+                has_cache and model_key in cached and not is_excluded
+            )
+            known_unsupported = bool(
+                model_key and ((has_cache and model_key not in cached) or is_excluded)
+            )
+            observed_at = _finite_stamp(record.get("models_observed_at", 0))
+            return (
+                has_cache,
+                len(cached),
+                supports,
+                is_excluded,
+                observed_at,
+                known_unsupported,
+            )
+
+        healthy_rows = [row for row in rows if is_healthy(row[4])]
+        if model_key:
+            supported_rows = [
+                row
+                for row in healthy_rows
+                if cap_info(row[4])[0] and cap_info(row[4])[2]
+            ]
+            unknown_rows = [
+                row
+                for row in healthy_rows
+                if not cap_info(row[4])[0] and not cap_info(row[4])[3]
+            ]
+            model_probe_needed = bool(
+                healthy_rows and not supported_rows and not unknown_rows
+            )
+            eligible_rows = (
+                supported_rows
+                if supported_rows
+                else (unknown_rows if unknown_rows else [])
+            )
+        else:
+            model_probe_needed = False
+            eligible_rows = healthy_rows
+
+        def eligible_row(account_key: object) -> tuple[int, int, str, str, str] | None:
+            if not isinstance(account_key, str):
+                return None
+            return next((item for item in eligible_rows if item[4] == account_key), None)
 
         if affinity_key and pin_affinity:
             assignment = affinities.get(affinity_digest)
             assignment = assignment if isinstance(assignment, dict) else {}
             preferred_key = assignment.get("account_key")
-            preferred = healthy_row(preferred_key)
+            preferred = eligible_row(preferred_key)
             if preferred is not None:
                 _store_affinity_assignment(
                     affinities,
@@ -2688,7 +2926,7 @@ def _pick_account(
                 _save_state_unlocked(state)
                 return preferred[2], preferred[3], "affinity"
 
-            selected = healthy_row(assignment.get("selected_key"))
+            selected = eligible_row(assignment.get("selected_key"))
             if selected is not None:
                 if isinstance(preferred_key, str) and any(
                     row[4] == preferred_key for row in rows
@@ -2708,90 +2946,114 @@ def _pick_account(
                 _save_state_unlocked(state)
                 return selected[2], selected[3], reason
 
-        if strategy == "lru":
+        if model_probe_needed:
+            # Issue #119: newly launched model absent from all healthy caches
+            # (or rejected by every lane): probe the healthy lane with the
+            # stalest capability observation (preferring lanes without an
+            # explicit exclusion for this model).
+            def probe_score(
+                row: tuple[int, int, str, str, str],
+            ) -> tuple[bool, float, int, int]:
+                _, _, _, is_excluded, observed_at, _ = cap_info(row[4])
+                return (is_excluded, observed_at, row[0], row[1])
+
+            chosen = min(healthy_rows, key=probe_score)
+            record = health.get(chosen[4])
+            record = dict(record) if isinstance(record, dict) else {}
+            record["last_selected"] = now
+            health[chosen[4]] = record
+            if affinity_key:
+                assignment = affinities.get(affinity_digest)
+                assignment = assignment if isinstance(assignment, dict) else {}
+                preferred_key = assignment.get("account_key")
+                account_key = (
+                    preferred_key
+                    if pin_affinity
+                    and isinstance(preferred_key, str)
+                    and any(row[4] == preferred_key for row in rows)
+                    else chosen[4]
+                )
+                _store_affinity_assignment(
+                    affinities,
+                    affinity_digest,
+                    account_key,
+                    chosen[4],
+                    now,
+                )
+            _save_state_unlocked(state)
+            return chosen[2], chosen[3], "model-probe"
+
+        if strategy == "lru" and eligible_rows:
             # Issue #117: new assignments and remaps away from a quarantined
             # lane rotate by local observation only.  A just-expired
             # cooldown_until keeps ranking the lane behind longer-idle
             # lanes until other lanes' last_selected values pass it, so
             # rotation recovers with no reset logic.  Healthy affinity
             # pins returned above; the all-cooling probe below is unchanged.
-            healthy = [row for row in rows if healthy_row(row[4]) is not None]
-            if healthy:
-                def lane_score(
-                    row: tuple[int, int, str, str, str],
-                ) -> tuple[float, int, int]:
-                    record = health.get(row[4])
-                    record = record if isinstance(record, dict) else {}
-
-                    def stamp(value: object) -> float:
-                        # A hand-edited or half-written record must never
-                        # poison the ordering (NaN keys are unordered).
-                        if (
-                            isinstance(value, (int, float))
-                            and not isinstance(value, bool)
-                            and math.isfinite(value)
-                        ):
-                            return float(value)
-                        return 0.0
-
-                    return (
-                        max(stamp(record.get("last_selected", 0)),
-                            stamp(record.get("cooldown_until", 0))),
-                        row[0],
-                        row[1],
-                    )
-
-                chosen = min(healthy, key=lane_score)
-                record = health.get(chosen[4])
-                record = record if isinstance(record, dict) else {}
-                record["last_selected"] = now
-                health[chosen[4]] = record
-                reason = "lru"
-                if affinity_key:
-                    assignment = affinities.get(affinity_digest)
-                    assignment = assignment if isinstance(assignment, dict) else {}
-                    preferred = next(
-                        (row for row in rows if row[4] == assignment.get("account_key")),
-                        None,
-                    )
-                    if pin_affinity:
-                        reason = "affinity-failover" if preferred is not None else "affinity"
-                        _store_affinity_assignment(
-                            affinities,
-                            affinity_digest,
-                            preferred[4] if preferred is not None else chosen[4],
-                            chosen[4],
-                            now,
-                        )
-                    else:
-                        _store_affinity_assignment(
-                            affinities,
-                            affinity_digest,
-                            chosen[4],
-                            chosen[4],
-                            now,
-                        )
-                saved = _save_state_unlocked(state)
-                if affinity_key and not saved:
-                    # Without a durable pin a resumed request could route
-                    # elsewhere; fall back to the stable rendezvous route.
-                    fallback = _affinity_pick(healthy, affinity_key)
-                    return fallback[2], fallback[3], "affinity-state-fallback"
-                return chosen[2], chosen[3], reason
-
-        for priority in sorted({row[0] for row in rows}):
-            pool = []
-            for row in rows:
-                if row[0] != priority:
-                    continue
+            def lane_score(
+                row: tuple[int, int, str, str, str],
+            ) -> tuple[float, int, int, int]:
                 record = health.get(row[4])
                 record = record if isinstance(record, dict) else {}
-                until = record.get("cooldown_until", 0)
-                until = float(until) if isinstance(until, (int, float)) else 0.0
-                if until <= now:
-                    pool.append(row)
+                cap_count = cap_info(row[4])[1] if model_key else 0
+                return (
+                    max(
+                        _finite_stamp(record.get("last_selected", 0)),
+                        _finite_stamp(record.get("cooldown_until", 0)),
+                    ),
+                    cap_count,
+                    row[0],
+                    row[1],
+                )
+
+            chosen = min(eligible_rows, key=lane_score)
+            record = health.get(chosen[4])
+            record = dict(record) if isinstance(record, dict) else {}
+            record["last_selected"] = now
+            health[chosen[4]] = record
+            reason = "lru"
+            if affinity_key:
+                assignment = affinities.get(affinity_digest)
+                assignment = assignment if isinstance(assignment, dict) else {}
+                preferred = next(
+                    (row for row in rows if row[4] == assignment.get("account_key")),
+                    None,
+                )
+                if pin_affinity:
+                    reason = "affinity-failover" if preferred is not None else "affinity"
+                    _store_affinity_assignment(
+                        affinities,
+                        affinity_digest,
+                        preferred[4] if preferred is not None else chosen[4],
+                        chosen[4],
+                        now,
+                    )
+                else:
+                    _store_affinity_assignment(
+                        affinities,
+                        affinity_digest,
+                        chosen[4],
+                        chosen[4],
+                        now,
+                    )
+            saved = _save_state_unlocked(state)
+            if affinity_key and not saved:
+                # Without a durable pin a resumed request could route
+                # elsewhere; fall back to the stable rendezvous route.
+                fallback = _affinity_pick(eligible_rows, affinity_key)
+                return fallback[2], fallback[3], "affinity-state-fallback"
+            return chosen[2], chosen[3], reason
+
+        for priority in sorted({row[0] for row in eligible_rows}):
+            pool = [row for row in eligible_rows if row[0] == priority]
             if not pool:
                 continue
+            if model_key and all(cap_info(row[4])[0] for row in pool):
+                # Tier conservation: within the same priority tier, prefer the
+                # lowest-capability lanes first so higher-tier quota stays
+                # available for exclusive models.
+                min_cap = min(cap_info(row[4])[1] for row in pool)
+                pool = [row for row in pool if cap_info(row[4])[1] == min_cap]
 
             if affinity_key:
                 assignment = affinities.get(affinity_digest)
@@ -2884,8 +3146,9 @@ def _pick_account(
             record = record if isinstance(record, dict) else {}
             until = record.get("cooldown_until", 0)
             until = float(until) if isinstance(until, (int, float)) else 0.0
-            candidates.append((until, row[0], row[1], row))
-        _, _, _, chosen = min(candidates)
+            known_unsupported = cap_info(row[4])[5] if model_key else False
+            candidates.append((known_unsupported, until, row[0], row[1], row))
+        _, _, _, _, chosen = min(candidates)
         if affinity_key:
             assignment = affinities.get(affinity_digest)
             assignment = assignment if isinstance(assignment, dict) else {}
@@ -2983,6 +3246,97 @@ def _classify_json_error(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _classify_model_unsupported_error(line: str) -> str | None:
+    """Return redacted error detail when a structured error rejects a model."""
+    try:
+        payload = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    for error_detail in _iter_structured_error_details(payload):
+        detail = json.dumps(error_detail, ensure_ascii=False)
+        if _classify_failure(detail):
+            continue
+        if _MODEL_UNSUPPORTED_RE.search(detail):
+            return detail
+    return None
+
+
+class _ModelCapabilityRelay:
+    """Passively observe server model lists and evict stale entries on error."""
+
+    def __init__(self, env_model: str = "") -> None:
+        self._lock = threading.Lock()
+        self._env_model = str(env_model or "").strip()
+        self._pending_models: dict[object, str] = {}
+        self._last_model = self._env_model
+
+    def active_model(self) -> str:
+        with self._lock:
+            return self._last_model or self._env_model
+
+    def before(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        request_id = payload.get("id")
+        method = payload.get("method")
+        raw_params = payload.get("params")
+        params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+        req_model = ""
+        if method == "session/set_model":
+            req_model = str(params.get("modelId") or "").strip()
+        elif method == "session/set_config_option":
+            if str(params.get("configId") or "").strip().lower() == "model":
+                req_model = str(params.get("value") or "").strip()
+        elif method in ("session/new", "session/resume", "session/load", "session/prompt"):
+            req_model = self._env_model
+        if req_model:
+            with self._lock:
+                self._last_model = req_model
+                if isinstance(request_id, (int, str)) and not isinstance(request_id, bool):
+                    self._pending_models[request_id] = req_model
+        elif method and isinstance(request_id, (int, str)) and not isinstance(request_id, bool):
+            with self._lock:
+                if self._last_model:
+                    self._pending_models[request_id] = self._last_model
+
+    def after(self, line: str, home: str, label: str) -> None:
+        try:
+            payload = json.loads(line)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        request_id = payload.get("id")
+        pending_model = ""
+        if (
+            "method" not in payload
+            and isinstance(request_id, (int, str))
+            and not isinstance(request_id, bool)
+        ):
+            with self._lock:
+                pending_model = self._pending_models.pop(request_id, "")
+        if "method" not in payload and "error" not in payload:
+            models = _extract_session_models(payload.get("result"))
+            if models:
+                _record_account_models(home, label, models)
+                return
+        if payload.get("method") == "session/update":
+            params = payload.get("params")
+            update = params.get("update") if isinstance(params, dict) else None
+            if isinstance(update, dict):
+                models = _extract_session_models(update)
+                if models:
+                    _record_account_models(home, label, models)
+        if _classify_json_error(line) is None:
+            unsupported = _classify_model_unsupported_error(line)
+            if unsupported is not None:
+                target = pending_model or self.active_model()
+                _evict_account_model(home, label, target, detail=unsupported)
+
+
 def _path_kind(path: str) -> str:
     """Classify one path via lstat (final symlink component inspected)."""
     if not path:
@@ -3018,8 +3372,198 @@ _REGISTRY_INVALID_MESSAGE = (
 )
 
 
-def run_doctor(env: Mapping[str, str] | None = None) -> int:
-    """Print the resolved path contract; write nothing; print no secrets.
+def _probe_lane_models(
+    launcher: str,
+    home: str,
+    label: str,
+    *,
+    state_path: str,
+    base_env: Mapping[str, str],
+) -> tuple[list[str] | None, str]:
+    """Query one lane's official ACP server for its available models."""
+    raw_timeout = (base_env.get("ACP_MUX_PROBE_TIMEOUT") or "").strip()
+    try:
+        timeout = float(raw_timeout) if raw_timeout else 15.0
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 15.0
+    except ValueError:
+        timeout = 15.0
+
+    child_env = {
+        k: v for k, v in base_env.items() if not k.startswith("ACP_MUX_")
+    }
+    child_env["HOME"] = home
+    child_env["GEMINI_HOME"] = pinned_gemini_home(home)
+
+    probe_lease: _LaneLease | None = None
+    if fcntl is not None:
+        try:
+            probe_lease = _LaneLease(home, label, state_path=state_path)
+        except OSError:
+            return None, "lease-unavailable"
+
+    proc: subprocess.Popen[str] | None = None
+    threads: list[threading.Thread] = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="acp-mux-probe-") as probe_cwd:
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "env": child_env,
+                "cwd": probe_cwd,
+                "text": True,
+                "bufsize": 1,
+            }
+            if probe_lease is not None:
+                popen_kwargs["pass_fds"] = (probe_lease.fd,)
+            try:
+                proc = subprocess.Popen([launcher, "--uid="], **popen_kwargs)
+            except OSError:
+                return None, "spawn-failed"
+
+            inbox: queue.Queue[str | None] = queue.Queue()
+
+            def _pump_out() -> None:
+                assert proc is not None
+                for raw in proc.stdout or ():
+                    inbox.put(raw)
+                inbox.put(None)
+
+            def _drain_err() -> None:
+                assert proc is not None
+                for _ in proc.stderr or ():
+                    pass
+
+            threads = [
+                threading.Thread(target=_pump_out, daemon=True),
+                threading.Thread(target=_drain_err, daemon=True),
+            ]
+            for thread in threads:
+                thread.start()
+
+            deadline = time.monotonic() + timeout
+
+            def _send(obj: dict[str, Any]) -> bool:
+                assert proc is not None
+                if proc.stdin is None or proc.stdin.closed:
+                    return False
+                try:
+                    proc.stdin.write(json.dumps(obj) + "\n")
+                    proc.stdin.flush()
+                    return True
+                except (OSError, ValueError):
+                    return False
+
+            def _wait_response(target_id: int) -> dict[str, Any] | None:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    try:
+                        raw = inbox.get(timeout=min(remaining, 0.25))
+                    except queue.Empty:
+                        if proc is not None and proc.poll() is not None and inbox.empty():
+                            return None
+                        continue
+                    if raw is None:
+                        return None
+                    try:
+                        msg = json.loads(raw)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(msg, dict):
+                        continue
+                    if "method" in msg and "id" in msg:
+                        req_id = msg["id"]
+                        if msg.get("method") == "session/request_permission":
+                            _send({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"outcome": {"outcome": "cancelled"}},
+                            })
+                        else:
+                            _send({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32601, "message": "Method not found"},
+                            })
+                        continue
+                    if "method" not in msg and msg.get("id") == target_id:
+                        return msg
+
+            if not _send({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": {"readTextFile": False, "writeTextFile": False},
+                        "terminal": False,
+                    },
+                    "clientInfo": {
+                        "name": "hermes-antigravity-acp-mux-doctor",
+                        "version": "1.0.0",
+                    },
+                },
+            }):
+                return None, "initialize-write-failed"
+            init_resp = _wait_response(1)
+            if init_resp is None:
+                return None, "initialize-timeout"
+            if "error" in init_resp:
+                return None, "initialize-error"
+
+            if not _send({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": probe_cwd, "mcpServers": []},
+            }):
+                return None, "session-new-write-failed"
+            sess_resp = _wait_response(2)
+            if sess_resp is None:
+                return None, "session-new-timeout"
+            if "error" in sess_resp:
+                return None, "session-new-error"
+            models = _extract_session_models(sess_resp.get("result"))
+            if not models:
+                return None, "no-models-offered"
+            return models, ""
+    finally:
+        if proc is not None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+            for thread in threads:
+                thread.join(timeout=1)
+        if probe_lease is not None:
+            try:
+                probe_lease.touch()
+            except OSError:
+                pass
+            probe_lease.close()
+
+
+def run_doctor(
+    env: Mapping[str, str] | None = None,
+    *,
+    refresh_models: bool = False,
+) -> int:
+    """Print the resolved path contract; write nothing unless --refresh-models; print no secrets.
 
     Exit codes: 0 clean, 1 findings to review, 2 registry present but
     unusable.  Account labels are never printed; lanes appear only as a
@@ -3073,6 +3617,10 @@ def run_doctor(env: Mapping[str, str] | None = None) -> int:
             "default home is not explicit (set ACP_MUX_DEFAULT_HOME or registry default_home)"
         )
 
+    probe_targets: list[tuple[int, str, str]] = []
+    if problem == "missing":
+        probe_targets.append((0, default_home, "default"))
+
     if not problem and entries is not None:
         lines.append(f"registry-accounts={len(entries)}")
         seen: dict = {}
@@ -3083,9 +3631,11 @@ def run_doctor(env: Mapping[str, str] | None = None) -> int:
             )
             home, label, _priority, _key = _account(entry, default_home)
             status = "lane"
+            eligible_for_probe = True
             if missing_home and versioned and not default_explicit:
                 status = "excluded:missing-home-in-versioned-registry"
                 warnings.append(f"account[{index}] omits home in a schema_version registry")
+                eligible_for_probe = False
             elif missing_home and not default_explicit:
                 status = "resolved-default:legacy-control-home"
                 warnings.append(
@@ -3096,6 +3646,7 @@ def run_doctor(env: Mapping[str, str] | None = None) -> int:
             elif not os.path.isabs(home):
                 status = "excluded:home-not-absolute"
                 warnings.append(f"account[{index}] home is not absolute")
+                eligible_for_probe = False
             lane_kind = _path_kind(home)
             if lane_kind == "symlink":
                 warnings.append(f"account[{index}] home is a symlink")
@@ -3112,11 +3663,48 @@ def run_doctor(env: Mapping[str, str] | None = None) -> int:
                 f"auth-store-dir-exists={os.path.isdir(store_dir)} "
                 f"status={status}"
             )
+            if eligible_for_probe:
+                probe_targets.append((index, home, label))
             canonical = os.path.abspath(os.path.expanduser(home))
             if canonical in seen:
                 warnings.append(f"accounts {seen[canonical]} and {index} share the same home")
             else:
                 seen[canonical] = index
+
+    launcher = layout["par"]
+    if refresh_models and not fatal:
+        if launcher and os.path.exists(launcher):
+            for index, home, label in probe_targets:
+                fp = _lane_fingerprint(home, label)
+                violation = mcp_config_violation(pinned_gemini_home(home))
+                if violation is not None:
+                    warnings.append(
+                        f"account[{index}] lane={fp} models-refresh-blocked ({violation})"
+                    )
+                    continue
+                models, err_reason = _probe_lane_models(
+                    launcher,
+                    home,
+                    label,
+                    state_path=layout["state_path"],
+                    base_env=values,
+                )
+                if models:
+                    _record_account_models(
+                        home,
+                        label,
+                        models,
+                        state_path=layout["state_path"],
+                    )
+                    lines.append(
+                        f"account[{index}] lane={fp} models-refreshed={len(models)}"
+                    )
+                else:
+                    warnings.append(
+                        f"account[{index}] lane={fp} models-refresh-failed ({err_reason})"
+                    )
+        else:
+            lines.append("models-refresh=skipped")
 
     state = layout["state_path"]
     state_kind = _path_kind(state)
@@ -3215,7 +3803,15 @@ def run_doctor(env: Mapping[str, str] | None = None) -> int:
 
 def main(relay_guard: Any = None) -> int:
     if sys.argv[1:2] in (["doctor"], ["--doctor"]):
-        return run_doctor()
+        extra = sys.argv[2:]
+        if not extra:
+            return run_doctor()
+        if extra == ["--refresh-models"]:
+            return run_doctor(refresh_models=True)
+        sys.stderr.write(
+            f"antigravity-acp-mux: unsupported doctor flag(s): {' '.join(extra)}\n"
+        )
+        return 2
     if sys.argv[1:2] in (["inventory"], ["--inventory"]):
         return run_inventory()
     if not PAR or not os.path.exists(PAR):
@@ -3232,6 +3828,8 @@ def main(relay_guard: Any = None) -> int:
     owner_prune_run = False
     pump_threads: list[threading.Thread] = []
     owner_relay = _SessionOwnerRelay()
+    requested_model = os.environ.get("ACP_MUX_MODEL", "").strip()
+    model_relay = _ModelCapabilityRelay(env_model=requested_model)
 
     def pump_upstream_out() -> None:
         assert upstream is not None
@@ -3240,9 +3838,11 @@ def main(relay_guard: Any = None) -> int:
                 failure = _classify_json_error(line)
                 if failure:
                     _mark_failure(bound_home, bound_label, failure[0], failure[1])
+                model_relay.after(line, bound_home, bound_label)
                 sys.stdout.write(owner_relay.after(line, bound_home, bound_label))
                 sys.stdout.flush()
                 continue
+            model_relay.after(line, bound_home, bound_label)
             out_lines = relay_guard.on_upstream_stdout(
                 line,
                 bound_home,
@@ -3269,28 +3869,22 @@ def main(relay_guard: Any = None) -> int:
                 kind = classify_stderr(redacted)
                 if kind:
                     _mark_failure(bound_home, bound_label, kind, redacted)
+                elif _MODEL_UNSUPPORTED_RE.search(redacted):
+                    _evict_account_model(
+                        bound_home,
+                        bound_label,
+                        model_relay.active_model(),
+                        detail=redacted,
+                    )
             sys.stderr.write(redacted + "\n")
             sys.stderr.flush()
 
     def bind(home: str, label: str, reason: str) -> bool:
         nonlocal upstream, bound_home, bound_label, lease
-        env = dict(os.environ)
-        env.pop("ACP_MUX_AFFINITY", None)
-        env.pop("ACP_MUX_AFFINITY_PIN", None)
-        env.pop("ACP_MUX_AFFINITY_TTL_SECONDS", None)
-        env.pop("ACP_MUX_AFFINITY_MAX_ENTRIES", None)
-        env.pop("ACP_MUX_SESSION_ID", None)
-        env.pop("ACP_MUX_SESSION_GC", None)
-        # F2 declarations belong to the mux's owner ledger, never to the
-        # official server: strip them before the vendor subprocess spawn.
-        env.pop("ACP_MUX_SESSION_ORIGIN", None)
-        env.pop("ACP_MUX_SESSION_LIFECYCLE", None)
-        # Issue #24: the F3/F4 deletion-authority acks are the mux fence's
-        # operator evidence.  They must not become ambient authority for
-        # the vendor child (or anything it spawns) — strip at the same
-        # boundary as the other mux-only control signals.
-        env.pop("ACP_MUX_F3_CUTOVER_ACK", None)
-        env.pop("ACP_MUX_F4_PROCESS_TREE_ACK", None)
+        # Strip every mux-only control variable (including ACP_MUX_MODEL,
+        # affinity controls, session ownership/GC markers, and F3/F4 acks)
+        # so none of them leak into the official vendor child environment.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ACP_MUX_")}
         env["HOME"] = home
         env["GEMINI_HOME"] = pinned_gemini_home(home)
         violation = mcp_config_violation(env["GEMINI_HOME"])
@@ -3459,6 +4053,7 @@ def main(relay_guard: Any = None) -> int:
                     home, label, reason = _pick_account(
                         affinity=os.environ.get("ACP_MUX_AFFINITY", ""),
                         pin_affinity=os.environ.get("ACP_MUX_AFFINITY_PIN") == "1",
+                        model=requested_model,
                     )
                 if reason == "registry-invalid":
                     sys.stderr.write(_REGISTRY_INVALID_MESSAGE)
@@ -3488,6 +4083,7 @@ def main(relay_guard: Any = None) -> int:
                 sys.stdout.write(owner_error)
                 sys.stdout.flush()
                 continue
+            model_relay.before(payload)
             assert upstream is not None and upstream.stdin is not None
             if upstream.poll() not in (None, 0):
                 _mark_failure(bound_home, bound_label, "crash", f"exit={upstream.returncode}")

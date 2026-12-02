@@ -109,9 +109,11 @@ def _classify_vendor_execution_error_payload(
     if not text.startswith(_VENDOR_EXECUTION_PREFIX):
         return None
     kind = _classify_failure_text(text)
-    if kind is None:
-        return None
-    return kind, text
+    if kind is not None:
+        return kind, text
+    if base._MODEL_UNSUPPORTED_RE.search(text):
+        return "model-unsupported", text
+    return None
 
 
 def _classify_inband_turn_head(head: str) -> tuple[str, str] | None:
@@ -215,6 +217,7 @@ class _AntigravityRelayGuard:
         self._turn_hold_open = False
         self._failed_turn_active = False
         self._turn_tool_activity = 0
+        self._last_model = os.environ.get("ACP_MUX_MODEL", "").strip()
 
     def classify_stderr(self, text: str) -> str | None:
         return _classify_failure_text(text)
@@ -227,6 +230,23 @@ class _AntigravityRelayGuard:
         bound_home: str,
         bound_label: str,
     ) -> str | None:
+        if isinstance(payload, dict):
+            raw_params = payload.get("params")
+            if isinstance(raw_params, dict):
+                if method == "session/set_model":
+                    candidate = str(raw_params.get("modelId") or "").strip()
+                    if candidate:
+                        with self._lock:
+                            self._last_model = candidate
+                elif (
+                    method == "session/set_config_option"
+                    and str(raw_params.get("configId") or "").strip().lower() == "model"
+                ):
+                    candidate = str(raw_params.get("value") or "").strip()
+                    if candidate:
+                        with self._lock:
+                            self._last_model = candidate
+
         if method == "session/prompt" and request_id is not None:
             with self._lock:
                 self._pending_prompt_id = request_id
@@ -299,9 +319,17 @@ class _AntigravityRelayGuard:
 
             embedded = _classify_vendor_execution_error_payload(payload)
             if embedded is not None:
-                base._mark_failure(
-                    bound_home, bound_label, embedded[0], embedded[1]
-                )
+                if embedded[0] == "model-unsupported":
+                    base._evict_account_model(
+                        bound_home,
+                        bound_label,
+                        self._last_model,
+                        detail=embedded[1],
+                    )
+                else:
+                    base._mark_failure(
+                        bound_home, bound_label, embedded[0], embedded[1]
+                    )
                 request_id = self._pending_prompt_id
                 if request_id is not None:
                     self._pending_prompt_id = None

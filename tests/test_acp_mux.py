@@ -1163,3 +1163,590 @@ def test_nested_quota_error_quarantines_account_and_remaps_affinity(tmp_path):
     finally:
         acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
     assert remapped[1] != original_label
+
+
+def test_model_prefilter_mixed_tier_conservation_priority_and_lru(tmp_path):
+    promo = tmp_path / "promo"
+    pro = tmp_path / "pro"
+    ultra = tmp_path / "ultra"
+    for d in (promo, pro, ultra):
+        d.mkdir()
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "strategy": "priority",
+                "accounts": [
+                    {"home": str(ultra), "label": "ultra", "priority": 0},
+                    {"home": str(pro), "label": "pro", "priority": 0},
+                    {"home": str(promo), "label": "promo", "priority": 0},
+                ],
+            }
+        )
+    )
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("ultra", ultra): {
+                        "models": [
+                            "fake-model-shared",
+                            "fake-model-pro",
+                            "fake-model-ultra",
+                        ],
+                        "models_observed_at": 100.0,
+                    },
+                    _health_key("pro", pro): {
+                        "models": ["fake-model-shared", "fake-model-pro"],
+                        "models_observed_at": 100.0,
+                    },
+                    _health_key("promo", promo): {
+                        "models": ["fake-model-shared"],
+                        "models_observed_at": 100.0,
+                    },
+                },
+                "affinities": {},
+            }
+        )
+    )
+
+    old_registry, old_state = acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH
+    try:
+        acp_mux.REGISTRY_PATH = str(registry)
+        acp_mux.STATE_PATH = str(state)
+
+        # Priority strategy conserves higher-tier lanes for tier-exclusive models.
+        _, label_shared, _ = acp_mux._pick_account(
+            now=200.0, model="fake-model-shared"
+        )
+        assert label_shared == "promo"
+
+        _, label_pro, _ = acp_mux._pick_account(now=201.0, model="fake-model-pro")
+        assert label_pro == "pro"
+
+        _, label_ultra, _ = acp_mux._pick_account(
+            now=202.0, model="fake-model-ultra"
+        )
+        assert label_ultra == "ultra"
+
+        # Empty/unset model preserves legacy priority round-robin without filtering.
+        _, label_unset, reason_unset = acp_mux._pick_account(now=203.0, model="")
+        assert label_unset == "ultra"
+        assert reason_unset == "round-robin"
+
+        # LRU strategy skips unsupported lanes and breaks idle-time ties toward smaller model sets.
+        registry.write_text(
+            json.dumps(
+                {
+                    "strategy": "lru",
+                    "accounts": [
+                        {"home": str(ultra), "label": "ultra", "priority": 0},
+                        {"home": str(pro), "label": "pro", "priority": 0},
+                        {"home": str(promo), "label": "promo", "priority": 0},
+                    ],
+                }
+            )
+        )
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "cursor": {},
+                    "accounts": {
+                        _health_key("ultra", ultra): {
+                            "models": [
+                                "fake-model-shared",
+                                "fake-model-pro",
+                                "fake-model-ultra",
+                            ],
+                            "models_observed_at": 100.0,
+                        },
+                        _health_key("pro", pro): {
+                            "models": ["fake-model-shared", "fake-model-pro"],
+                            "models_observed_at": 100.0,
+                        },
+                        _health_key("promo", promo): {
+                            "models": ["fake-model-shared"],
+                            "models_observed_at": 100.0,
+                        },
+                    },
+                    "affinities": {},
+                }
+            )
+        )
+        _, lru_first, lru_reason = acp_mux._pick_account(
+            now=204.0, model="fake-model-pro"
+        )
+        assert lru_first == "pro"
+        assert lru_reason == "lru"
+        _, lru_second, _ = acp_mux._pick_account(now=205.0, model="fake-model-pro")
+        assert lru_second == "ultra"
+    finally:
+        acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
+
+
+def test_model_prefilter_preserves_affinity_failover_and_cooldown_probe(tmp_path):
+    promo = tmp_path / "promo"
+    pro = tmp_path / "pro"
+    promo.mkdir()
+    pro.mkdir()
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(promo), "label": "promo", "priority": 0},
+                    {"home": str(pro), "label": "pro", "priority": 0},
+                ]
+            }
+        )
+    )
+    digest = acp_mux._affinity_digest("conv-119")
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("promo", promo): {
+                        "models": ["fake-model-shared"],
+                        "models_observed_at": 100.0,
+                    },
+                    _health_key("pro", pro): {
+                        "models": ["fake-model-shared", "fake-model-pro"],
+                        "models_observed_at": 100.0,
+                    },
+                },
+                "affinities": {
+                    digest: {
+                        "account_key": _health_key("promo", promo),
+                        "selected_key": _health_key("promo", promo),
+                        "updated_at": 100.0,
+                    }
+                },
+            }
+        )
+    )
+
+    old_registry, old_state = acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH
+    try:
+        acp_mux.REGISTRY_PATH = str(registry)
+        acp_mux.STATE_PATH = str(state)
+
+        # Pinned affinity stays on promo when promo supports the requested model.
+        _, label_keep, reason_keep = acp_mux._pick_account(
+            now=150.0,
+            affinity="conv-119",
+            pin_affinity=True,
+            model="fake-model-shared",
+        )
+        assert label_keep == "promo"
+        assert reason_keep == "affinity"
+
+        # Switching to a model promo does not support fails over to pro cleanly.
+        _, label_failover, reason_failover = acp_mux._pick_account(
+            now=151.0,
+            affinity="conv-119",
+            pin_affinity=True,
+            model="fake-model-pro",
+        )
+        assert label_failover == "pro"
+        assert reason_failover == "affinity-failover"
+
+        # All-cooldown fallback still probes, preferring lanes known to support the model.
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "cursor": {},
+                    "accounts": {
+                        _health_key("promo", promo): {
+                            "cooldown_until": 500.0,
+                            "models": ["fake-model-shared"],
+                            "models_observed_at": 100.0,
+                        },
+                        _health_key("pro", pro): {
+                            "cooldown_until": 600.0,
+                            "models": ["fake-model-shared", "fake-model-pro"],
+                            "models_observed_at": 100.0,
+                        },
+                    },
+                    "affinities": {},
+                }
+            )
+        )
+        _, probe_label, probe_reason = acp_mux._pick_account(
+            now=200.0, model="fake-model-pro"
+        )
+        assert probe_label == "pro"
+        assert probe_reason == "cooldown-probe"
+    finally:
+        acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
+
+
+def test_legacy_state_compat_and_stalest_probe_for_new_model(tmp_path):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(a), "label": "a", "priority": 0},
+                    {"home": str(b), "label": "b", "priority": 0},
+                ]
+            }
+        )
+    )
+    # Legacy state format without models / models_observed_at fields.
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {"0": 0},
+                "accounts": {
+                    _health_key("a", a): {"cooldown_until": 9999.0},
+                },
+                "affinities": {},
+            }
+        )
+    )
+
+    old_registry, old_state = acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH
+    try:
+        acp_mux.REGISTRY_PATH = str(registry)
+        acp_mux.STATE_PATH = str(state)
+        _, legacy_label, _ = acp_mux._pick_account(now=100.0, model="fake-model-new")
+        assert legacy_label == "b"
+
+        # Both lanes cached without fake-model-new: probe the stalest observed lane.
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "cursor": {},
+                    "accounts": {
+                        _health_key("a", a): {
+                            "models": ["fake-model-shared"],
+                            "models_observed_at": 250.0,
+                        },
+                        _health_key("b", b): {
+                            "models": ["fake-model-shared"],
+                            "models_observed_at": 120.0,
+                        },
+                    },
+                    "affinities": {},
+                }
+            )
+        )
+        _, probe_label, probe_reason = acp_mux._pick_account(
+            now=300.0, model="fake-model-new"
+        )
+        assert probe_label == "b"
+        assert probe_reason == "model-probe"
+    finally:
+        acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
+
+
+def test_doctor_refresh_models_warms_cache_and_prefilters_first_request(tmp_path):
+    promo = tmp_path / "promo"
+    pro = tmp_path / "pro"
+    promo.mkdir()
+    pro.mkdir()
+    spawn_log = tmp_path / "spawns.jsonl"
+    fake = tmp_path / "fake_acp_tier.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(spawn_log)!r}\n"
+        "home = os.environ.get('HOME', '')\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'home': home, 'has_mux_model': 'ACP_MUX_MODEL' in os.environ}) + '\\n')\n"
+        "models = ['fake-model-shared'] if home.endswith('promo') else ['fake-model-shared', 'fake-model-pro']\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-warm',\n"
+        "            'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': models[0], 'options': [{'value': m} for m in models]}],\n"
+        "            'models': {'availableModels': [{'modelId': m} for m in models]},\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn', 'served_by': os.path.basename(home)}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    log = tmp_path / "mux.log"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "default_home": str(promo),
+                "accounts": [
+                    {"home": str(promo), "label": "promo-secret-label", "priority": 0},
+                    {"home": str(pro), "label": "pro-secret-label", "priority": 0},
+                ],
+            }
+        )
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(log),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+        }
+    )
+
+    # Plain doctor remains strictly read-only.
+    plain = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "acp_mux.py"), "doctor"],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert plain.returncode == 0, plain.stderr
+    assert not state.exists()
+    assert not spawn_log.exists()
+
+    # doctor --refresh-models warms acp-mux-state.json via official ACP handshake.
+    warm = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "acp_mux.py"),
+            "doctor",
+            "--refresh-models",
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert warm.returncode == 0, warm.stdout + warm.stderr
+    assert "promo-secret-label" not in warm.stdout
+    assert "pro-secret-label" not in warm.stdout
+    assert "models-refreshed=1" in warm.stdout
+    assert "models-refreshed=2" in warm.stdout
+
+    persisted = json.loads(state.read_text(encoding="utf-8"))
+    assert persisted["accounts"][_health_key("promo-secret-label", promo)]["models"] == [
+        "fake-model-shared"
+    ]
+    assert persisted["accounts"][_health_key("pro-secret-label", pro)]["models"] == [
+        "fake-model-shared",
+        "fake-model-pro",
+    ]
+    assert persisted["accounts"][_health_key("pro-secret-label", pro)][
+        "models_observed_at"
+    ] > 0
+
+    spawn_log.unlink()
+    env["ACP_MUX_MODEL"] = "fake-model-pro"
+    requests = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/prompt"}),
+            "",
+        ]
+    )
+    routed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "acp_mux.py")],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert routed.returncode == 0, routed.stderr
+    spawns = [
+        json.loads(line)
+        for line in spawn_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert spawns == [{"home": str(pro), "has_mux_model": False}]
+    responses = [
+        json.loads(line)
+        for line in routed.stdout.splitlines()
+        if line.strip()
+    ]
+    prompt_res = [r for r in responses if r.get("id") == 3]
+    assert prompt_res[0]["result"]["served_by"] == "pro"
+
+
+def test_relay_passive_refresh_and_selective_model_eviction_without_quarantine(
+    tmp_path,
+):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    fake = tmp_path / "fake_acp_evict.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-1',\n"
+        "            'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-shared', 'options': [{'value': 'fake-model-shared'}, {'value': 'fake-model-retired'}]}],\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/set_model':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unsupported model'}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {\n"
+        "            'sessionUpdate': 'config_option_update',\n"
+        "            'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-shared', 'options': [{'value': 'fake-model-shared'}, {'value': 'fake-model-added'}]}],\n"
+        "        }}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    log = tmp_path / "mux.log"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(a), "label": "a", "priority": 0},
+                    {"home": str(b), "label": "b", "priority": 1},
+                ]
+            }
+        )
+    )
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("a", a): {
+                        "models": ["fake-model-shared", "fake-model-retired"],
+                        "models_observed_at": 100.0,
+                    },
+                    _health_key("b", b): {
+                        "models": ["fake-model-shared", "fake-model-retired"],
+                        "models_observed_at": 100.0,
+                    },
+                },
+                "affinities": {},
+            }
+        )
+    )
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(log),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+            "ACP_MUX_MODEL": "fake-model-retired",
+        }
+    )
+
+    # First run: a is chosen; session/set_model rejects fake-model-retired -> evict without quarantine.
+    requests_evict = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_model",
+                    "params": {"sessionId": "s-1", "modelId": "fake-model-retired"},
+                }
+            ),
+            "",
+        ]
+    )
+    res_evict = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "acp_mux.py")],
+        input=requests_evict,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res_evict.returncode == 0, res_evict.stderr
+    persisted = json.loads(state.read_text(encoding="utf-8"))
+    rec_a = persisted["accounts"][_health_key("a", a)]
+    assert "fake-model-retired" not in rec_a["models"]
+    assert "fake-model-retired" in rec_a["excluded_models"]
+    assert rec_a.get("cooldown_until", 0) == 0
+
+    old_registry, old_state = acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH
+    try:
+        acp_mux.REGISTRY_PATH = str(registry)
+        acp_mux.STATE_PATH = str(state)
+        # Subsequent request for fake-model-retired routes to b.
+        _, next_retired, _ = acp_mux._pick_account(
+            now=acp_mux.time.time(), model="fake-model-retired"
+        )
+        assert next_retired == "b"
+        # Lane a remains healthy for fake-model-shared.
+        _, next_shared, _ = acp_mux._pick_account(
+            now=acp_mux.time.time(), model="fake-model-shared"
+        )
+        assert next_shared == "a"
+    finally:
+        acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
+
+    # Second run on lane a: passive config_option_update refreshes models list.
+    env["ACP_MUX_MODEL"] = "fake-model-shared"
+    requests_update = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/prompt"}),
+            "",
+        ]
+    )
+    res_update = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "acp_mux.py")],
+        input=requests_update,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res_update.returncode == 0, res_update.stderr
+    persisted2 = json.loads(state.read_text(encoding="utf-8"))
+    rec_a2 = persisted2["accounts"][_health_key("a", a)]
+    assert "fake-model-added" in rec_a2["models"]

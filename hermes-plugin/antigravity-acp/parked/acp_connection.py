@@ -73,6 +73,7 @@ log = logging.getLogger(__name__)
 MUX_ENV_KEYS = frozenset(
     {
         "ACP_MUX_AFFINITY",
+        "ACP_MUX_MODEL",
         "ACP_MUX_SESSION_ID",
         "ACP_MUX_AFFINITY_PIN",
         "ACP_MUX_AFFINITY_TTL_SECONDS",

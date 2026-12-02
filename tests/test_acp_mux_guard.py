@@ -436,3 +436,259 @@ for line in sys.stdin:
     record = health[f"a\t{account_home}"]
     assert record["reason"] == "validation"
     assert record["cooldown_until"] > record["last_failure_at"] + 86_000
+
+
+def test_guard_doctor_refresh_models_and_model_prefilter_e2e(tmp_path) -> None:
+    promo = tmp_path / "promo"
+    pro = tmp_path / "pro"
+    promo.mkdir()
+    pro.mkdir()
+    spawn_log = tmp_path / "spawns.jsonl"
+    fake = tmp_path / "fake-acp"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(spawn_log)!r}\n"
+        "home = os.environ.get('HOME', '')\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'home': home, 'has_mux_model': 'ACP_MUX_MODEL' in os.environ}) + '\\n')\n"
+        "models = ['fake-model-shared'] if home.endswith('promo') else ['fake-model-shared', 'fake-model-pro']\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-guard',\n"
+        "            'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': models[0], 'options': [{'value': m} for m in models]}],\n"
+        "            'models': {'availableModels': [{'modelId': m} for m in models]},\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn', 'served_by': os.path.basename(home)}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    log = tmp_path / "mux.log"
+    registry.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "default_home": str(promo),
+                "accounts": [
+                    {"home": str(promo), "label": "promo", "priority": 0},
+                    {"home": str(pro), "label": "pro", "priority": 0},
+                ],
+            }
+        )
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(log),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+        }
+    )
+
+    wrapper = GUARD_PATH.with_name("antigravity-acp-mux")
+    if os.name != "nt" and wrapper.exists():
+        env_wrapper = dict(env, PYTHON=sys.executable)
+        warm = subprocess.run(
+            ["sh", str(wrapper), "doctor", "--refresh-models"],
+            text=True,
+            capture_output=True,
+            env=env_wrapper,
+            timeout=15,
+            check=False,
+        )
+    else:
+        warm = subprocess.run(
+            [sys.executable, str(GUARD_PATH), "doctor", "--refresh-models"],
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+    assert warm.returncode == 0, warm.stdout + warm.stderr
+    assert "models-refreshed=2" in warm.stdout
+
+    spawn_log.unlink()
+    env["ACP_MUX_MODEL"] = "fake-model-pro"
+    requests = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(tmp_path), "mcpServers": []},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": "s-guard",
+                        "prompt": [{"type": "text", "text": "hello"}],
+                    },
+                }
+            ),
+            "",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, str(GUARD_PATH)],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    spawns = [
+        json.loads(line)
+        for line in spawn_log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert spawns == [{"home": str(pro), "has_mux_model": False}]
+    msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    prompt_msgs = [m for m in msgs if m.get("id") == 3]
+    assert prompt_msgs[0]["result"]["served_by"] == "pro"
+
+
+def test_guard_embedded_model_unsupported_evicts_only_model_without_quarantine(
+    tmp_path,
+) -> None:
+    fake = tmp_path / "fake-acp"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json
+import sys
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    rid = req.get('id')
+    if method == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1}}), flush=True)
+    elif method == 'session/new':
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{
+            'sessionId':'s-test',
+            'configOptions':[{'id':'model','category':'model','currentValue':'fake-model-shared','options':[{'value':'fake-model-shared'},{'value':'fake-model-pro'}]}],
+        }}), flush=True)
+    elif method == 'session/prompt':
+        print(json.dumps({
+            'jsonrpc':'2.0',
+            'method':'session/update',
+            'params':{'update':{
+                'sessionUpdate':'agent_message_chunk',
+                'content':{'type':'text','text':'Agent execution error: Agent execution terminated due to error. ("unsupported model")'}
+            }}
+        }), flush=True)
+        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}}), flush=True)
+"""
+    )
+    fake.chmod(0o755)
+
+    account_home = tmp_path / "account-a"
+    account_home.mkdir()
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    log = tmp_path / "mux.log"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(account_home), "label": "a", "priority": 0}
+                ]
+            }
+        )
+    )
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    f"a\t{account_home}": {
+                        "models": ["fake-model-shared", "fake-model-pro"],
+                        "models_observed_at": 100.0,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(log),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+            "ACP_MUX_MODEL": "fake-model-pro",
+        }
+    )
+    requests = "\n".join(
+        json.dumps(item)
+        for item in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": str(tmp_path), "mcpServers": []},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "s-test",
+                    "prompt": [{"type": "text", "text": "hello"}],
+                },
+            },
+        ]
+    ) + "\n"
+
+    proc = subprocess.run(
+        [sys.executable, str(GUARD_PATH)],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    messages = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    prompt_responses = [message for message in messages if message.get("id") == 3]
+    assert len(prompt_responses) == 1
+    assert "error" in prompt_responses[0]
+    assert "model-unsupported" in prompt_responses[0]["error"]["message"]
+
+    health = json.loads(state.read_text())["accounts"]
+    record = health[f"a\t{account_home}"]
+    assert record["models"] == ["fake-model-shared"]
+    assert "fake-model-pro" in record["excluded_models"]
+    assert record.get("cooldown_until", 0) == 0

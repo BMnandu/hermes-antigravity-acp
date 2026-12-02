@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import queue
@@ -156,8 +157,33 @@ class RateLimited(ProviderError):
     """
 
 
+class ModelUnsupported(ProviderError):
+    """The bound mux lane rejected the requested model as unsupported/unavailable."""
+
+
 class StepTimeout(ProviderError):
     """No ACP activity for a whole model step."""
+
+
+_MODEL_UNSUPPORTED_RE = re.compile(
+    r"(?:"
+    r"\b(?:unsupported|unknown|unavailable|disallowed)[_ -]+model\b"
+    r"|\bmodel(?:[_ -]+(?:id|name))?(?:\s+['\"`]?[A-Za-z0-9._:-]+['\"`]?)?\s+(?:is\s+)?"
+    r"(?:not\s+(?:supported|available|found|offered|allowed|enabled|accessible)"
+    r"|unsupported|unavailable|unknown|does\s+not\s+exist)\b"
+    r"|\b(?:does not|doesn't)\s+(?:support|offer)\s+(?:requested\s+)?model\b"
+    r"|\bmodel[_ -](?:not[_ -]found|unavailable|unsupported)\b"
+    r"|\bprovider\s+model-unsupported\s+failure\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _mux_model_env_value(model: str | None) -> str:
+    value = str(model or "").strip()
+    if not value or value in ("antigravity-acp", "antigravity-acp-mcp"):
+        return ""
+    return value
 
 
 # Contract with the account mux's in-band provider-error guard: when automatic
@@ -195,6 +221,8 @@ def _provider_failure_class(payload: BaseException) -> str | None:
         return "quota"
     if _AUTH_RE.search(text):
         return "auth"
+    if _MODEL_UNSUPPORTED_RE.search(text):
+        return "model-unsupported"
     return None
 
 
@@ -743,7 +771,7 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 
 class Conversation:
-    def __init__(self, key: str, spawn: Callable[[str, str], AcpConnection], *, stateless: bool = False,
+    def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float = STEP_DEADLINE_SECONDS, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
@@ -751,7 +779,16 @@ class Conversation:
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None):
         self.key = key
-        self._spawn = spawn  # (key, cwd) -> started + initialized AcpConnection
+        self._spawn = spawn  # (key, cwd[, model=...]) -> started + initialized AcpConnection
+        try:
+            sig = inspect.signature(spawn)
+            self._spawn_accepts_model = (
+                "model" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            self._spawn_accepts_model = False
+        self._conn_model = ""
         self.stateless = stateless
         self.step_deadline = step_deadline
         self.call_deadline = call_deadline
@@ -837,13 +874,14 @@ class Conversation:
             try:
                 started = self.begin(messages, tools, model, token, thinking)
                 return started if "guest" in started else self.finish(started)
-            except RateLimited:
+            except (RateLimited, ModelUnsupported) as exc:
                 if (retries <= 0 or time.monotonic() > deadline
                         or (token is not None and token.is_set())):
                     raise
                 retries -= 1
-                logger.warning("acp-mcp: rate-limited on the bound mux lane; failing over to a "
-                               "fresh mux (%d failover(s) left)", retries)
+                reason = "model-unsupported" if isinstance(exc, ModelUnsupported) else "rate-limited"
+                logger.warning("acp-mcp: %s on the bound mux lane; failing over to a "
+                               "fresh mux (%d failover(s) left)", reason, retries)
 
     def begin(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
               token: threading.Event | None = None, thinking: str | None = None,
@@ -1059,18 +1097,27 @@ class Conversation:
 
     # ---- session lifecycle -----------------------------------------------------------------------------------
 
-    def _connection(self) -> AcpConnection:
+    def _connection(self, model: str | None = None) -> AcpConnection:
+        req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
         with self._spawn_lock:
             with self.lock:
                 conn = self.conn
-            if conn is not None and not conn.exited:
+                model_changed = self._spawn_accepts_model and req_model != self._conn_model
+            if conn is not None and not conn.exited and not model_changed:
                 return conn
             if conn is not None:
+                with self.lock:
+                    if self.conn is conn:
+                        self.conn = None
                 conn.close()
-            conn = self._spawn(self.key, self.cwd)
+            if self._spawn_accepts_model:
+                conn = self._spawn(self.key, self.cwd, model=req_model or None)
+            else:
+                conn = self._spawn(self.key, self.cwd)
             with self.lock:
                 if not self.closed:
                     self.conn = conn
+                    self._conn_model = req_model
                     return conn
             conn.close()  # the conversation was closed while this child was spawning (e.g. a cancelled guest)
             raise CancelledByUser("conversation closed while starting Antigravity")
@@ -1079,7 +1126,7 @@ class Conversation:
                          model: str | None, tools_fp: str, token: threading.Event,
                          thinking: str | None = None) -> None:
         """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
-        conn = self._connection()
+        conn = self._connection(model)
         server = ParkedMcpServer(mcp_tools(tools), lambda call: self._on_call(gen, call), deadline=self.call_deadline,
                                  on_deadline=lambda call: self._on_deadline(gen, call)).start()
         gate = PermissionGate(server.server_name, server.tool_names,
@@ -1088,8 +1135,30 @@ class Conversation:
         try:
             session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
                                   thinking=thinking)
-        except Exception:
+        except Exception as exc:
             server.close()
+            failure = _provider_failure_class(exc)
+            if failure == "model-unsupported":
+                raise self._fail(
+                    gen,
+                    "model-unsupported",
+                    ModelUnsupported(f"Antigravity ACP model unsupported: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure == "quota":
+                raise self._fail(
+                    gen,
+                    "rate-limit",
+                    RateLimited(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
+            if failure in ("auth", "replay-suppressed"):
+                raise self._fail(
+                    gen,
+                    failure,
+                    ProviderError(f"Antigravity ACP request failed: {type(exc).__name__}: {exc}"),
+                    drop_conn=True,
+                ) from None
             raise
         abort: BaseException | None = None
         with self.lock:
@@ -1490,6 +1559,8 @@ class Conversation:
             # the same way but must never be replayed.
             failure = _provider_failure_class(payload)
             detail = f"Antigravity ACP request failed: {type(payload).__name__}: {payload}"
+            if failure == "model-unsupported":
+                raise self._fail(gen, "model-unsupported", ModelUnsupported(detail), drop_conn=True)
             if failure == "quota":
                 raise self._fail(gen, "rate-limit", RateLimited(detail), drop_conn=True)
             if failure == "auth":

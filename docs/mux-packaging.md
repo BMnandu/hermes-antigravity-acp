@@ -65,6 +65,42 @@ otherwise unchanged by the strategy. Any other `"strategy"` value
 (including an explicit `null`) makes the registry invalid (mux refuses
 to start; `doctor` reports `registry-problem=invalid-strategy`).
 
+### Model-aware lane pre-filtering (`ACP_MUX_MODEL`)
+
+When a caller sets `ACP_MUX_MODEL` (passed automatically by both the
+Replay and Parked-MCP plugin engines for non-sentinel model selections),
+the mux pre-filters healthy lanes using the dynamic per-account
+capability cache stored inside `acp-mux-state.json` (`models` and
+`models_observed_at`, plus short-lived `excluded_models` on cold lanes):
+
+- **Server-authored capability cache**: Capabilities come strictly from
+  the official ACP server's `session/new` / `session/resume` responses and
+  `config_option_update` notifications (`configOptions` model groups and
+  `models.availableModels`), never from hardcoded model IDs in
+  `accounts.json` or mux code.
+- **Mixed-tier pre-filtering & conservation**: Healthy lanes whose cached
+  `models` list excludes `ACP_MUX_MODEL` (or whose `excluded_models`
+  records a recent unsupported rejection) are skipped before spawning the
+  official child. Unobserved lanes remain eligible; if only excluded
+  lanes remain, the mux falls back to `model-probe` using the stalest
+  `models_observed_at` lane so newly enabled models are discovered. When
+  multiple healthy lanes support the model, `priority` narrows within an
+  equal priority tier to the smallest matching model set (to preserve
+  higher-tier lanes for tier-exclusive models), and `lru` breaks idle-time
+  ties in favor of the smaller model set.
+- **Selective eviction without quarantine**: If an invocation still hits
+  an unsupported-model rejection, only that model is evicted from the
+  lane's capability cache (`excluded_models` when uncached) and the
+  plugin fails over to another eligible lane — without placing the lane
+  into quota (`900s`) or crash (`60s`) quarantine.
+- **Cold-start cache warm-up (`doctor --refresh-models`)**: Plain `doctor`
+  remains strictly read-only. Passing `--refresh-models` (`acp_mux.py
+  doctor --refresh-models`, `antigravity-acp-mux.py doctor
+  --refresh-models`, or `antigravity-acp-mux doctor --refresh-models`)
+  probes each account's `session/new` surface (stopping before any
+  prompt) to populate `models` and `models_observed_at` up front while
+  keeping output free of account labels or credentials.
+
 ## Status (doctor)
 
 ```sh

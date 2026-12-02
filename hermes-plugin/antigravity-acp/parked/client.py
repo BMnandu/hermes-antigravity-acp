@@ -62,9 +62,22 @@ def _default_command() -> tuple[str, list[str]]:
     return (_configured_command() or _default_official_command()), []
 
 
+def _mux_model_env_value(model: str | None) -> str:
+    value = str(model or "").strip()
+    if not value or value in ("antigravity-acp", "antigravity-acp-mcp"):
+        return ""
+    return value
+
+
 def _spawn_factory(command: str, args: list[str]):
-    def spawn(key: str, cwd: str) -> AcpConnection:
-        conn = AcpConnection(command, args, cwd, mux_env={"ACP_MUX_AFFINITY": key} if key else None)
+    def spawn(key: str, cwd: str, model: str | None = None) -> AcpConnection:
+        mux_env: dict[str, str] = {}
+        if key:
+            mux_env["ACP_MUX_AFFINITY"] = key
+        norm_model = _mux_model_env_value(model)
+        if norm_model:
+            mux_env["ACP_MUX_MODEL"] = norm_model
+        conn = AcpConnection(command, args, cwd, mux_env=mux_env or None)
         try:
             conn.start()
             conn.initialize()

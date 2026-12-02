@@ -883,3 +883,125 @@ def test_legacy_workspace_env_does_not_move_session_root(monkeypatch, tmp_path):
     # no explicit cwd: the pin is ignored and no RuntimeError is raised
     resolved = module._resolve_acp_working_directory(None)
     assert resolved != str(workspace.resolve())
+
+
+def test_build_subprocess_env_drops_ambient_acp_mux_model(monkeypatch, tmp_path):
+    """Ambient host ACP_MUX_MODEL must never leak via _build_subprocess_env."""
+    _, module, _, _ = _isolation(monkeypatch, tmp_path)
+    _poison_parent_environment(monkeypatch, tmp_path)
+    monkeypatch.setenv("ACP_MUX_MODEL", "fake-model-leaked")
+
+    monkeypatch.setattr(module, "build_hermes_subprocess_env", lambda: None)
+    offline_env = module._build_subprocess_env()
+    assert "ACP_MUX_MODEL" not in offline_env
+
+    policy_result = dict(REALISTIC_UPSTREAM_POLICY_RESULT)
+    policy_result["ACP_MUX_MODEL"] = "fake-model-leaked"
+    monkeypatch.setattr(module, "build_hermes_subprocess_env", lambda: policy_result)
+    policy_env = module._build_subprocess_env()
+    assert "ACP_MUX_MODEL" not in policy_env
+
+
+def test_replay_client_spawn_propagates_acp_mux_model_and_isolates_warm_pool(
+    monkeypatch, tmp_path
+):
+    """AntigravityACPClient sets ACP_MUX_MODEL only for non-sentinel models and pools per model."""
+    _, module, _, workspace = _isolation(monkeypatch, tmp_path)
+    seen_env_path = tmp_path / "seen_env.jsonl"
+    fake_server = tmp_path / "fake_acp_model_env.py"
+    fake_server.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(seen_env_path)!r}\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'has': 'ACP_MUX_MODEL' in os.environ, 'val': os.environ.get('ACP_MUX_MODEL')}) + '\\n')\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': f's-{rid}'}}), flush=True)\n"
+        "    elif method in ('session/set_model', 'session/set_config_option'):\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 's', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ok'}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_POOL", "1")
+    client = module.AntigravityACPClient(
+        acp_command=sys.executable,
+        acp_args=[str(fake_server)],
+        acp_cwd=str(workspace),
+        timeout_seconds=10.0,
+        rate_limit_retries=0,
+    )
+    try:
+        for req_model in ("", "antigravity-acp", "antigravity-acp-mcp", "fake-model-pro", "fake-model-pro", "fake-model-shared"):
+            client.chat.completions.create(
+                messages=[{"role": "user", "content": "hi"}],
+                model=req_model or None,
+            )
+    finally:
+        client.close()
+
+    rows = [json.loads(line) for line in seen_env_path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [
+        {"has": False, "val": None},
+        {"has": True, "val": "fake-model-pro"},
+        {"has": True, "val": "fake-model-shared"},
+    ]
+
+
+def test_replay_client_fails_over_on_model_unsupported_error(monkeypatch, tmp_path):
+    """Unsupported-model rejection on lane 1 triggers bounded failover to lane 2."""
+    _, module, _, workspace = _isolation(monkeypatch, tmp_path)
+    counter = tmp_path / "calls.txt"
+    fake_server = tmp_path / "fake_acp_model_failover.py"
+    fake_server.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"COUNTER = pathlib.Path({str(counter)!r})\n"
+        "idx = int(COUNTER.read_text()) + 1 if COUNTER.exists() else 1\n"
+        "COUNTER.write_text(str(idx))\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': f's-{idx}'}}), flush=True)\n"
+        "    elif method == 'session/set_model':\n"
+        "        if idx == 1:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unsupported model: fake-model-pro'}}), flush=True)\n"
+        "        else:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': f's-{idx}', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'served-by-lane-2'}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_server.chmod(0o755)
+
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_POOL", "0")
+    client = module.AntigravityACPClient(
+        acp_command=sys.executable,
+        acp_args=[str(fake_server)],
+        acp_cwd=str(workspace),
+        timeout_seconds=10.0,
+        rate_limit_retries=1,
+    )
+    try:
+        res = client.chat.completions.create(
+            messages=[{"role": "user", "content": "hi"}],
+            model="fake-model-pro",
+        )
+        assert res.choices[0].message.content == "served-by-lane-2"
+        assert int(counter.read_text()) == 2
+    finally:
+        client.close()

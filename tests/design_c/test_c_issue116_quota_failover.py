@@ -395,3 +395,119 @@ def test_mux_e2e_bounded_failover_switches_lanes_within_one_turn(tmp_path):
     health = json.loads(state.read_text(encoding="utf-8"))["accounts"]
     assert any(r.get("reason") == "quota" and r.get("label") == "lane-a"
                for r in health.values())
+
+
+def test_parked_mux_env_allowlist_and_model_propagation(tmp_path):
+    """ACP_MUX_MODEL is allowlisted in MUX_ENV_KEYS and omitted for sentinel names."""
+    from antigravity_acp_mcp.acp_connection import MUX_ENV_KEYS
+    from antigravity_acp_mcp.client import _spawn_factory
+
+    assert "ACP_MUX_MODEL" in MUX_ENV_KEYS
+    with pytest.raises(ValueError, match="not a permitted mux control variable"):
+        AcpConnection(sys.executable, ["-c", "pass"], str(tmp_path), mux_env={"ACP_MUX_EVIL": "1"})
+
+    env_log = tmp_path / "parked_env.jsonl"
+    fake = tmp_path / "fake_parked_init.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"LOG = {str(env_log)!r}\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'has': 'ACP_MUX_MODEL' in os.environ, 'val': os.environ.get('ACP_MUX_MODEL')}) + '\\n')\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': msg.get('id'), 'result': {'protocolVersion': 1}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    spawn = _spawn_factory(sys.executable, [str(fake)])
+    for req_model in (None, "", "antigravity-acp", "antigravity-acp-mcp", "fake-model-pro"):
+        conn = spawn("k-env", str(tmp_path), model=req_model)
+        conn.close()
+
+    rows = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines()]
+    assert rows == [
+        {"has": False, "val": None},
+        {"has": False, "val": None},
+        {"has": False, "val": None},
+        {"has": False, "val": None},
+        {"has": True, "val": "fake-model-pro"},
+    ]
+
+
+def test_parked_conversation_respawns_on_model_change_and_fails_over_on_model_unsupported(tmp_path):
+    """Parked Conversation respawns on model switch and fails over on ModelUnsupported."""
+    from antigravity_acp_mcp.conversation import ModelUnsupported
+
+    env_log = tmp_path / "conv_env.jsonl"
+    fake = tmp_path / "fake_parked_conv.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        f"LOG = {str(env_log)!r}\n"
+        f"CNT = pathlib.Path({str(tmp_path / 'cnt.txt')!r})\n"
+        "idx = int(CNT.read_text()) + 1 if CNT.exists() else 1\n"
+        "CNT.write_text(str(idx))\n"
+        "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'idx': idx, 'model_env': os.environ.get('ACP_MUX_MODEL')}) + '\\n')\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    rid, method = msg.get('id'), msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {'mcpCapabilities': {'http': True}}}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': f's-{idx}'}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        if idx == 2:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32602, 'message': 'unsupported model: fake-model-pro'}}), flush=True)\n"
+        "        else:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': f's-{idx}', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': f'reply-{idx}'}}}}), flush=True)\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n"
+        "    elif rid is not None:\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    conns: list[AcpConnection] = []
+
+    def spawn(key: str, cwd: str, model: str | None = None) -> AcpConnection:
+        mux_env = {"ACP_MUX_AFFINITY": key}
+        if model:
+            mux_env["ACP_MUX_MODEL"] = model
+        conn = AcpConnection(sys.executable, [str(fake)], cwd, mux_env=mux_env)
+        conn.start()
+        conn.initialize()
+        conns.append(conn)
+        return conn
+
+    # Turn 1 uses fake-model-shared (idx 1); turn 2 switches to fake-model-pro,
+    # triggering a respawn (idx 2) which fails with ModelUnsupported and fails over (idx 3).
+    conv = Conversation("k-model", spawn, max_failovers=1)
+    try:
+        r1 = conv.run([SYS, U1], TOOLS, "fake-model-shared")
+        assert r1["text"] == "reply-1"
+        r2 = conv.run([SYS, U1], TOOLS, "fake-model-pro")
+        assert r2["text"] == "reply-3"
+    finally:
+        conv.close()
+
+    rows = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines()]
+    assert rows == [
+        {"idx": 1, "model_env": "fake-model-shared"},
+        {"idx": 2, "model_env": "fake-model-pro"},
+        {"idx": 3, "model_env": "fake-model-pro"},
+    ]
+    assert conns[0]._proc is not None and conns[0]._proc.poll() is not None
+    assert conns[1]._proc is not None and conns[1]._proc.poll() is not None
+
+    # With max_failovers=0, ModelUnsupported surfaces directly instead of retrying.
+    (tmp_path / "cnt.txt").write_text("1")
+    conv_no_retry = Conversation("k-no-retry", spawn, max_failovers=0)
+    try:
+        with pytest.raises(ModelUnsupported):
+            conv_no_retry.run([SYS, U1], TOOLS, "fake-model-pro")
+    finally:
+        conv_no_retry.close()
