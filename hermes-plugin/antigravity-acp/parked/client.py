@@ -20,8 +20,18 @@ from .conversation import (
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
 THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xhigh; overrides reasoning_effort
+MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"  # issue #116; 0..2 (Conversation clamps), default 1
 _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high",
                        "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh"}
+
+
+def max_failovers() -> int:
+    """Bounded in-turn mux-lane failovers per turn (issue #116); default 1."""
+    raw = os.environ.get(MAX_FAILOVERS_ENV, "").strip()
+    try:
+        return int(raw) if raw else 1
+    except ValueError:
+        return 1
 
 
 def thinking_level(reasoning_effort: Any) -> str | None:
@@ -74,7 +84,7 @@ def _registry(command: str, args: list[str]) -> Registry:
     with _registries_lock:
         reg = _registries.get(key)
         if reg is None:
-            reg = _registries[key] = Registry(_spawn_factory(command, args))
+            reg = _registries[key] = Registry(_spawn_factory(command, args), max_failovers=max_failovers())
         return reg
 
 

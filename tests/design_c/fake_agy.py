@@ -7,6 +7,7 @@ steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the sessi
        {"echo_last": true}                            agent_message_chunk with the last tool answer text
        {"silent": seconds}                            sleep without any output
        {"stderr": str}                                one line on stderr
+       {"error": {...}}                               JSON-RPC error reply for the prompt (provider-failure shape; ends the turn)
        {"foreign": true}                              a tool_call update that is not ours (native tool running)
        {"refused_native": true}                       a native tool tried and refused (pending -> failed)
 Prompts are numbered across fake processes (counted from the log), so a respawned child continues the script.
@@ -115,6 +116,16 @@ def run_prompt(rid, sid, text, steps, token):
         elif "stderr" in step:
             sys.stderr.write(step["stderr"] + "\n")
             sys.stderr.flush()
+        elif "error" in step:
+            # JSON-RPC error reply for the prompt — a provider-failure shape
+            # (mux-synthesized quota/auth errors, issue #116).  The turn ends
+            # here; nothing after this step runs.
+            with lock:
+                if token["done"]:
+                    return
+                token["done"] = True
+            emit({"jsonrpc": "2.0", "id": rid, "error": step["error"]})
+            return
         elif "usage" in step:
             update(sid, {"sessionUpdate": "usage_update", **step["usage"]})
         elif "result_usage" in step:

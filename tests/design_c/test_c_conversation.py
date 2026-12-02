@@ -206,7 +206,9 @@ def test_silence_after_resume_also_times_out(tmp_path):
 
 
 def test_real_429_line_raises_rate_limited_fast(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]])
+    # max_failovers=0 pins the surfacing contract (issue #116); the bounded
+    # in-turn failover path is pinned in test_c_issue116_quota_failover.py.
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited) as info:
@@ -241,7 +243,7 @@ def test_startup_info_plan_line_does_not_kill_a_normal_turn(tmp_path):
 
 
 def test_startup_info_line_does_not_mask_a_real_429(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]],
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}]], max_failovers=0,
                         behaviour_extra={"startup_stderr": [INFO_PLAN_LINE]})
     try:
         t = time.monotonic()
@@ -291,7 +293,7 @@ def test_error_record_with_info_shaped_middle_chunk_still_fast_fails(tmp_path):
     assert ERROR_LONG_MID_INFO[4096:].startswith(_INFOISH)  # boundary lands as designed
     assert ERROR_LONG_MID_INFO.index("Error 429") >= 2 * 4096  # signature in chunk 3
     conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_MID_INFO},
-                                    {"silent": 3}, {"text": "LATE"}]])
+                                    {"silent": 3}, {"text": "LATE"}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited):
@@ -319,7 +321,7 @@ def test_error_record_with_info_shaped_chunk2_carrying_its_own_signature_fast_fa
     assert 4096 <= idx < 2 * 4096                  # signature inside chunk 2
     assert ERROR_LONG_SIG_IN_CHUNK2[4096:].startswith(_INFOISH)
     conv, _ = make_conv(tmp_path, [[{"stderr": ERROR_LONG_SIG_IN_CHUNK2},
-                                    {"silent": 3}, {"text": "LATE"}]])
+                                    {"silent": 3}, {"text": "LATE"}]], max_failovers=0)
     try:
         t = time.monotonic()
         with pytest.raises(RateLimited):
@@ -361,7 +363,12 @@ def test_cancel_before_run_starts(tmp_path):
 
 
 def test_rate_limit_is_not_sticky_next_request_uses_a_fresh_child(tmp_path):
-    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}], [{"text": "back"}]])
+    # max_failovers=0 isolates the drop-and-reattach contract (issue #116):
+    # the rate-limited child is retired and the NEXT request spawns a fresh
+    # one.  The in-turn failover that consumes this behaviour is pinned in
+    # test_c_issue116_quota_failover.py.
+    conv, _ = make_conv(tmp_path, [[{"stderr": SAMPLE_429}, {"silent": 10}],
+                                   [{"text": "back"}]], max_failovers=0)
     try:
         with pytest.raises(RateLimited):
             conv.run([SYS, U1], TOOLS, "m")

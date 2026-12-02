@@ -37,7 +37,8 @@ from dataclasses import replace
 from typing import Any, TypeGuard
 
 from ._hermes_seam import get_runtime_session_env
-from .acp_connection import AcpConnection, AcpError
+from ._upstream import _AUTH_RE, _RATE_LIMIT_RE
+from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
     estimate_tokens,
     estimated_completion_usage,
@@ -147,11 +148,54 @@ class CancelledByUser(ProviderError):
 
 
 class RateLimited(ProviderError):
-    """agy's harness reported a 429 / RESOURCE_EXHAUSTED; not retried on another account."""
+    """agy's harness reported a 429 / RESOURCE_EXHAUSTED on the bound mux lane.
+
+    Issue #116: ``run()`` may spend its bounded failover budget retrying this
+    on a freshly spawned mux (healthy lane); every other failure class
+    surfaces unchanged.
+    """
 
 
 class StepTimeout(ProviderError):
     """No ACP activity for a whole model step."""
+
+
+# Contract with the account mux's in-band provider-error guard: when automatic
+# replay is unsafe (native tool activity already happened in the turn or the
+# official server's own reconnect failed), the synthetic JSON-RPC error carries
+# this marker and deliberately NO retryable quota signature.  The lane is still
+# quarantined in the mux's account health state, so the warm child must be
+# dropped (issue #116), but the turn must never be replayed in-turn.
+_REPLAY_SUPPRESSED = "automatic replay is suppressed"
+
+
+def _provider_failure_class(payload: BaseException) -> str | None:
+    """Fixed provider-failure class of a failed prompt, or None (issue #116).
+
+    ``AcpProcessExit`` carries the capture-time, severity-gated class the
+    connection reader computed; its message is the no-echo diagnostic whose
+    line/byte counts must never be string-matched (the Replay engine's
+    historical 401/403/429-bytes class).  JSON-RPC errors carry the
+    server/mux-authored ``rpc_message`` — the same structured surface the mux
+    itself classifies and the Replay engine's failover predicate consumes;
+    arbitrary exception text is never scanned.
+    """
+    if isinstance(payload, AcpProcessExit):
+        if payload.retry_class == "rate-limit":
+            return "quota"
+        if payload.retry_class == "authentication":
+            return "auth"
+        return None
+    text = getattr(payload, "rpc_message", None)
+    if not isinstance(text, str):
+        return None
+    if _REPLAY_SUPPRESSED in text:
+        return "replay-suppressed"
+    if _RATE_LIMIT_RE.search(text):
+        return "quota"
+    if _AUTH_RE.search(text):
+        return "auth"
+    return None
 
 
 def mcp_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -703,6 +747,7 @@ class Conversation:
                  step_deadline: float = STEP_DEADLINE_SECONDS, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
+                 max_failovers: int = 1, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None):
         self.key = key
@@ -712,6 +757,13 @@ class Conversation:
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
         self.collect_window = max(0.0, float(collect_window))
+        # Issue #116 bounded in-turn account failover (see run()).  The cap is
+        # a hard contract: a mux pool is small and every failover is a full
+        # replay (fresh spawn, prompt-cache miss, re-armed duplicate-tool guard).
+        # ``failover_deadline`` bounds the TOTAL wall time of one run() across
+        # all attempts; it defaults to one step budget per attempt.
+        self.max_failovers = max(0, min(int(max_failovers), 2))
+        self.failover_deadline = failover_deadline
         # Only a directory this conversation created is deleted on close; a caller's cwd (or initial_conn's) is not.
         # close() deletes the cwd only if this conversation created it, or the caller hands ownership over
         # (owns_cwd=True, e.g. a pool's pre-warmed temp dir); a caller's own workspace is never deleted.
@@ -763,9 +815,35 @@ class Conversation:
 
     def run(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
             token: threading.Event | None = None, thinking: str | None = None) -> dict:
-        """Serve one create. Returns {"text", "reasoning", "tool_calls": [ParkedCall], "finish_reason"}."""
-        started = self.begin(messages, tools, model, token, thinking)
-        return started if "guest" in started else self.finish(started)
+        """Serve one create. Returns {"text", "reasoning", "tool_calls": [ParkedCall], "finish_reason"}.
+
+        Issue #116: a retryable ``RateLimited`` means the mux already quarantined
+        the lane this conversation's child was bound to; the retired session and
+        the dropped connection make the next ``begin`` a full ``render_replay``
+        on a freshly spawned mux (healthy lane), carrying
+        ``<ACTIVE_REQUEST_PROGRESS>`` and the duplicate-tool guard.  That
+        failover is bounded by ``max_failovers`` and ONE shared deadline across
+        all attempts.  Every other outcome — replay-suppressed (native tool
+        activity), user cancellation, step/parked-call timeouts, open failures
+        (e.g. every lane quarantined), exhausted budget or deadline — surfaces
+        to Hermes unchanged.
+        """
+        retries = self.max_failovers
+        deadline = time.monotonic() + (
+            self.step_deadline * (1 + self.max_failovers)
+            if self.failover_deadline is None else self.failover_deadline
+        )
+        while True:
+            try:
+                started = self.begin(messages, tools, model, token, thinking)
+                return started if "guest" in started else self.finish(started)
+            except RateLimited:
+                if (retries <= 0 or time.monotonic() > deadline
+                        or (token is not None and token.is_set())):
+                    raise
+                retries -= 1
+                logger.warning("acp-mcp: rate-limited on the bound mux lane; failing over to a "
+                               "fresh mux (%d failover(s) left)", retries)
 
     def begin(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
               token: threading.Event | None = None, thinking: str | None = None,
@@ -1299,8 +1377,8 @@ class Conversation:
             self._drain_updates(gen)
             conn = self.conn
             if conn is not None and conn.saw_rate_limit:
-                raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED; "
-                                                               "not retried"), drop_conn=True)
+                raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED"),
+                                 drop_conn=True)
             try:
                 egen, kind, payload = self.events.get(timeout=0.2)
             except queue.Empty:
@@ -1403,23 +1481,38 @@ class Conversation:
             if kind == "foreign":
                 raise self._fail(gen, "native-tool", ProviderError("agy attempted a native tool; session cancelled"),
                                  drop_conn=True)
-            # error
-            raise self._fail(gen, "error", ProviderError(
-                f"Antigravity ACP request failed: {type(payload).__name__}: {payload}"))
+            # error — a provider failure the mux (or the official server) reported
+            # as a JSON-RPC error, or a dead child with a classified stderr.  A
+            # quota/auth class means the mux already quarantined the bound lane,
+            # so the warm child must be dropped even when stderr carried no 429
+            # line (issue #116): otherwise the next turn stays pinned to the
+            # quarantined lane.  A replay-suppressed failure quarantines the lane
+            # the same way but must never be replayed.
+            failure = _provider_failure_class(payload)
+            detail = f"Antigravity ACP request failed: {type(payload).__name__}: {payload}"
+            if failure == "quota":
+                raise self._fail(gen, "rate-limit", RateLimited(detail), drop_conn=True)
+            if failure == "auth":
+                raise self._fail(gen, "auth", ProviderError(detail), drop_conn=True)
+            if failure == "replay-suppressed":
+                raise self._fail(gen, "replay-suppressed", ProviderError(detail), drop_conn=True)
+            raise self._fail(gen, "error", ProviderError(detail))
 
 
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped."""
 
-    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS):
+    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS,
+                 max_failovers: int = 1):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
+        self._max_failovers = max_failovers
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
 
     def get(self, key: str) -> Conversation:
         if not key:
-            return Conversation("", self._spawn, stateless=True)
+            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
         now = time.monotonic()
         with self._lock:
             idle = [k for k, c in self._conversations.items()
@@ -1430,16 +1523,18 @@ class Registry:
                 # A cancelled conversation is terminal: its warm child is already
                 # reaped; the next turn gets a fresh one carrying the same fence so
                 # the rendered replay prefix stays byte-identical across the stop.
-                conv = Conversation(key, self._spawn, fence=conv.fence)
+                conv = Conversation(key, self._spawn, fence=conv.fence,
+                                  max_failovers=self._max_failovers)
                 self._conversations[key] = conv
             elif conv is None:
-                conv = self._conversations[key] = Conversation(key, self._spawn)
+                conv = self._conversations[key] = Conversation(key, self._spawn,
+                                                            max_failovers=self._max_failovers)
         for c in reaped:
             c.close()
         return conv
 
     def guest(self) -> Conversation:
-        return Conversation("", self._spawn, stateless=True)
+        return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
 
     def close_all(self) -> None:
         with self._lock:
