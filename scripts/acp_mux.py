@@ -9,7 +9,10 @@ v1 stdio agent. Per client session the mux:
    affinity assignments while keeping resumed ACP sessions account-sticky,
 3. spawns Google's official ``agy_acp_server.par`` with that account's HOME,
 4. relays ACP JSON-RPC unchanged while observing only explicit upstream
-   failures for future routing decisions.
+   failures for future routing decisions.  The single exception: a
+   ``session/new`` response's model surfaces are widened with the fleet's
+   learned capability union so one client picker sees every model any
+   healthy lane was observed offering; selection routing is unchanged.
 
 The mux deliberately does not open Antigravity credential files, exchange
 refresh tokens, or call private/internal Google quota APIs. Authentication
@@ -278,6 +281,9 @@ DEFAULT_HOME = _LAYOUT["default_home"]
 
 AUTH_COOLDOWN = float(os.environ.get("ACP_MUX_AUTH_COOLDOWN", "300"))
 QUOTA_COOLDOWN = float(os.environ.get("ACP_MUX_QUOTA_COOLDOWN", "900"))
+# Cached lane capabilities older than this never join the fleet-wide picker
+# surface served on session/new; a lane re-observes them on its next session.
+MODEL_CAPABILITY_STALE_SECONDS = 86400.0
 CRASH_COOLDOWN = float(os.environ.get("ACP_MUX_CRASH_COOLDOWN", "60"))
 
 _DEFAULT_AFFINITY_TTL_SECONDS = 24 * 60 * 60
@@ -2582,30 +2588,36 @@ def _state_lock(state_path: str | None = None) -> Iterator[None]:
         lock.close()
 
 
-def _iter_model_option_values(entries: object) -> list[str]:
-    out: list[str] = []
+def _iter_model_option_entries(entries: object) -> list[tuple[str, str]]:
+    """Walk one configOptions options/groups list into (value, name) pairs."""
+    out: list[tuple[str, str]] = []
     if not isinstance(entries, list):
         return out
     for item in entries:
         if not isinstance(item, dict) or item.get("disabled") is True:
             continue
         if isinstance(item.get("options"), list):
-            out.extend(_iter_model_option_values(item["options"]))
+            out.extend(_iter_model_option_entries(item["options"]))
         raw_val = item.get("value")
         if isinstance(raw_val, str) and raw_val.strip():
-            out.append(raw_val.strip())
+            raw_name = item.get("name")
+            out.append(
+                (raw_val.strip(), raw_name.strip() if isinstance(raw_name, str) else "")
+            )
     return out
 
 
-def _extract_session_models(container: object) -> list[str] | None:
-    """Extract offered model IDs from an ACP configOptions/models payload.
+def _extract_session_model_entries(container: object) -> list[tuple[str, str]] | None:
+    """Extract ``(model_id, display_name)`` pairs from an ACP model surface.
 
-    Returns ``None`` when the payload contains no model-capability surface so
-    unrelated responses never overwrite a learned cache.
+    Covers both server-authored surfaces (the ``configOptions`` model picker
+    and the legacy ``models.availableModels`` rows).  Returns ``None`` when
+    the payload contains no model-capability surface so unrelated responses
+    never overwrite a learned cache.
     """
     if not isinstance(container, dict):
         return None
-    collected: list[str] = []
+    collected: list[tuple[str, str]] = []
     config_options = container.get("configOptions")
     if isinstance(config_options, list):
         for opt in config_options:
@@ -2613,8 +2625,8 @@ def _extract_session_models(container: object) -> list[str] | None:
                 continue
             if opt.get("category") != "model" and opt.get("id") != "model":
                 continue
-            collected.extend(_iter_model_option_values(opt.get("options")))
-            collected.extend(_iter_model_option_values(opt.get("groups")))
+            collected.extend(_iter_model_option_entries(opt.get("options")))
+            collected.extend(_iter_model_option_entries(opt.get("groups")))
     models_obj = container.get("models")
     if isinstance(models_obj, dict):
         available = models_obj.get("availableModels")
@@ -2624,9 +2636,25 @@ def _extract_session_models(container: object) -> list[str] | None:
                     continue
                 mid = entry.get("modelId")
                 if isinstance(mid, str) and mid.strip():
-                    collected.append(mid.strip())
-    deduped = list(dict.fromkeys(collected))
-    return deduped if deduped else None
+                    raw_name = entry.get("name")
+                    collected.append(
+                        (mid.strip(), raw_name.strip() if isinstance(raw_name, str) else "")
+                    )
+    if not collected:
+        return None
+    names: dict[str, str] = {}
+    for mid, name in collected:
+        if mid not in names or (name and not names[mid]):
+            names[mid] = name
+    return list(names.items())
+
+
+def _extract_session_models(container: object) -> list[str] | None:
+    """Extract offered model IDs from an ACP configOptions/models payload."""
+    entries = _extract_session_model_entries(container)
+    if entries is None:
+        return None
+    return [mid for mid, _ in entries] or None
 
 
 def _record_account_models(
@@ -2634,6 +2662,7 @@ def _record_account_models(
     label: str,
     models: list[str],
     *,
+    names: dict[str, str] | None = None,
     now: float | None = None,
     state_path: str | None = None,
 ) -> None:
@@ -2657,6 +2686,14 @@ def _record_account_models(
         record["models"] = cleaned
         record["models_observed_at"] = ts
         record.pop("excluded_models", None)
+        if isinstance(names, dict):
+            merged = dict(record.get("model_names") or {})
+            for mid in cleaned:
+                raw_name = names.get(mid)
+                if isinstance(raw_name, str) and raw_name.strip():
+                    merged[mid] = raw_name.strip()
+            if merged:
+                record["model_names"] = merged
         accounts[key] = record
         _save_state_unlocked(state, state_path)
 
@@ -2698,6 +2735,11 @@ def _evict_account_model(
                 for m in record["models"]
                 if isinstance(m, str) and str(m).strip() and str(m).strip() != target
             ]
+        raw_names = record.get("model_names")
+        if isinstance(raw_names, dict) and target in raw_names:
+            names = dict(raw_names)
+            names.pop(target, None)
+            record["model_names"] = names
         raw_excluded = record.get("excluded_models")
         excluded = (
             [
@@ -2716,6 +2758,122 @@ def _evict_account_model(
         _save_state_unlocked(state, state_path)
     _log(f"model-cache-evict {label}: model={target} reason=model-unsupported")
     return True
+
+
+def _fleet_model_union(
+    now: float, state_path: str | None = None
+) -> list[tuple[str, str]]:
+    """(id, name) pairs cached by any healthy, freshly-observed lane.
+
+    Powers the fleet-wide picker surface: a model any lane was seen
+    offering is offered to the client even when the bound lane's live
+    catalog flaps it off (vendor entitlements vary per request).  Lanes in
+    cooldown, records older than ``MODEL_CAPABILITY_STALE_SECONDS``, and
+    per-lane ``excluded_models`` never contribute.
+    """
+    with _state_lock(state_path):
+        state = _load_state_unlocked(state_path)
+    union: dict[str, str] = {}
+    for record in state["accounts"].values():
+        if not isinstance(record, dict):
+            continue
+        cooldown = record.get("cooldown_until", 0)
+        if isinstance(cooldown, (int, float)) and cooldown > now:
+            continue
+        try:
+            observed = float(record.get("models_observed_at", 0))
+        except (TypeError, ValueError):
+            observed = 0.0
+        if (
+            not math.isfinite(observed)
+            or observed <= 0
+            or now - observed > MODEL_CAPABILITY_STALE_SECONDS
+        ):
+            continue
+        raw_models = record.get("models")
+        if not isinstance(raw_models, list):
+            continue
+        raw_excluded = record.get("excluded_models")
+        excluded = (
+            {str(m).strip() for m in raw_excluded if isinstance(m, str) and m.strip()}
+            if isinstance(raw_excluded, list)
+            else set()
+        )
+        raw_names = record.get("model_names")
+        names = raw_names if isinstance(raw_names, dict) else {}
+        for mid in raw_models:
+            if not isinstance(mid, str) or not mid.strip():
+                continue
+            mid = mid.strip()
+            if mid in excluded:
+                continue
+            raw_name = names.get(mid)
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if mid not in union or (name and not union[mid]):
+                union[mid] = name
+    return list(union.items())
+
+
+def _rewrite_session_new_models(
+    payload: dict, now: float, state_path: str | None = None
+) -> str | None:
+    """Merge the fleet model union into a session/new response's surfaces.
+
+    Returns the re-serialized line when entries were added, else ``None``.
+    Server-authored entries (ids, names, current selection) are preserved
+    untouched; only missing union members are appended.
+    """
+    result = payload.get("result")
+    if not isinstance(result, dict) or _extract_session_models(result) is None:
+        return None
+    union = _fleet_model_union(now, state_path=state_path)
+    if not union:
+        return None
+    changed = False
+    config_options = result.get("configOptions")
+    if isinstance(config_options, list):
+        for opt in config_options:
+            if not isinstance(opt, dict):
+                continue
+            if opt.get("category") != "model" and opt.get("id") != "model":
+                continue
+            options = opt.get("options")
+            if not isinstance(options, list):
+                continue
+            present = {
+                v for v, _ in _iter_model_option_entries(options)
+            } | {
+                v for v, _ in _iter_model_option_entries(opt.get("groups"))
+            }
+            for mid, name in union:
+                if mid in present:
+                    continue
+                entry: dict[str, str] = {"value": mid}
+                if name:
+                    entry["name"] = name
+                options.append(entry)
+                present.add(mid)
+                changed = True
+    models_obj = result.get("models")
+    if isinstance(models_obj, dict):
+        available = models_obj.get("availableModels")
+        if isinstance(available, list):
+            present = set()
+            for entry in available:
+                if isinstance(entry, dict) and isinstance(entry.get("modelId"), str):
+                    present.add(entry["modelId"].strip())
+            for mid, name in union:
+                if mid in present:
+                    continue
+                entry = {"modelId": mid}
+                if name:
+                    entry["name"] = name
+                available.append(entry)
+                present.add(mid)
+                changed = True
+    if not changed:
+        return None
+    return json.dumps(payload) + "\n"
 
 
 def _cooldown_for(kind: str) -> float:
@@ -3265,12 +3423,13 @@ def _classify_model_unsupported_error(line: str) -> str | None:
 
 
 class _ModelCapabilityRelay:
-    """Passively observe server model lists and evict stale entries on error."""
+    """Observe server model lists, evict stale entries, and widen picker surfaces."""
 
     def __init__(self, env_model: str = "") -> None:
         self._lock = threading.Lock()
         self._env_model = str(env_model or "").strip()
         self._pending_models: dict[object, str] = {}
+        self._new_session_ids: set = set()
         self._last_model = self._env_model
 
     def active_model(self) -> str:
@@ -3284,6 +3443,13 @@ class _ModelCapabilityRelay:
         method = payload.get("method")
         raw_params = payload.get("params")
         params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+        if (
+            method == "session/new"
+            and isinstance(request_id, (int, str))
+            and not isinstance(request_id, bool)
+        ):
+            with self._lock:
+                self._new_session_ids.add(request_id)
         req_model = ""
         if method == "session/set_model":
             req_model = str(params.get("modelId") or "").strip()
@@ -3302,15 +3468,16 @@ class _ModelCapabilityRelay:
                 if self._last_model:
                     self._pending_models[request_id] = self._last_model
 
-    def after(self, line: str, home: str, label: str) -> None:
+    def after(self, line: str, home: str, label: str) -> str:
         try:
             payload = json.loads(line)
         except (ValueError, TypeError):
-            return
+            return line
         if not isinstance(payload, dict):
-            return
+            return line
         request_id = payload.get("id")
         pending_model = ""
+        is_new_session = False
         if (
             "method" not in payload
             and isinstance(request_id, (int, str))
@@ -3318,23 +3485,34 @@ class _ModelCapabilityRelay:
         ):
             with self._lock:
                 pending_model = self._pending_models.pop(request_id, "")
+                is_new_session = request_id in self._new_session_ids
+                self._new_session_ids.discard(request_id)
+        out_line = line
         if "method" not in payload and "error" not in payload:
-            models = _extract_session_models(payload.get("result"))
-            if models:
-                _record_account_models(home, label, models)
-                return
+            entries = _extract_session_model_entries(payload.get("result"))
+            if entries:
+                _record_account_models(
+                    home, label, [mid for mid, _ in entries], names=dict(entries)
+                )
+            if is_new_session:
+                rewritten = _rewrite_session_new_models(payload, time.time())
+                if rewritten is not None:
+                    out_line = rewritten
         if payload.get("method") == "session/update":
             params = payload.get("params")
             update = params.get("update") if isinstance(params, dict) else None
             if isinstance(update, dict):
-                models = _extract_session_models(update)
-                if models:
-                    _record_account_models(home, label, models)
+                entries = _extract_session_model_entries(update)
+                if entries:
+                    _record_account_models(
+                        home, label, [mid for mid, _ in entries], names=dict(entries)
+                    )
         if _classify_json_error(line) is None:
             unsupported = _classify_model_unsupported_error(line)
             if unsupported is not None:
                 target = pending_model or self.active_model()
                 _evict_account_model(home, label, target, detail=unsupported)
+        return out_line
 
 
 def _path_kind(path: str) -> str:
@@ -3379,8 +3557,11 @@ def _probe_lane_models(
     *,
     state_path: str,
     base_env: Mapping[str, str],
-) -> tuple[list[str] | None, str]:
-    """Query one lane's official ACP server for its available models."""
+) -> tuple[list[str] | None, dict[str, str], str]:
+    """Query one lane's official ACP server for its available models.
+
+    Returns ``(model_ids, display_names_by_id, failure_reason)``.
+    """
     raw_timeout = (base_env.get("ACP_MUX_PROBE_TIMEOUT") or "").strip()
     try:
         timeout = float(raw_timeout) if raw_timeout else 15.0
@@ -3400,7 +3581,7 @@ def _probe_lane_models(
         try:
             probe_lease = _LaneLease(home, label, state_path=state_path)
         except OSError:
-            return None, "lease-unavailable"
+            return None, {}, "lease-unavailable"
 
     proc: subprocess.Popen[str] | None = None
     threads: list[threading.Thread] = []
@@ -3420,7 +3601,7 @@ def _probe_lane_models(
             try:
                 proc = subprocess.Popen([launcher, "--uid="], **popen_kwargs)
             except OSError:
-                return None, "spawn-failed"
+                return None, {}, "spawn-failed"
 
             inbox: queue.Queue[str | None] = queue.Queue()
 
@@ -3508,12 +3689,12 @@ def _probe_lane_models(
                     },
                 },
             }):
-                return None, "initialize-write-failed"
+                return None, {}, "initialize-write-failed"
             init_resp = _wait_response(1)
             if init_resp is None:
-                return None, "initialize-timeout"
+                return None, {}, "initialize-timeout"
             if "error" in init_resp:
-                return None, "initialize-error"
+                return None, {}, "initialize-error"
 
             if not _send({
                 "jsonrpc": "2.0",
@@ -3521,16 +3702,16 @@ def _probe_lane_models(
                 "method": "session/new",
                 "params": {"cwd": probe_cwd, "mcpServers": []},
             }):
-                return None, "session-new-write-failed"
+                return None, {}, "session-new-write-failed"
             sess_resp = _wait_response(2)
             if sess_resp is None:
-                return None, "session-new-timeout"
+                return None, {}, "session-new-timeout"
             if "error" in sess_resp:
-                return None, "session-new-error"
-            models = _extract_session_models(sess_resp.get("result"))
-            if not models:
-                return None, "no-models-offered"
-            return models, ""
+                return None, {}, "session-new-error"
+            entries = _extract_session_model_entries(sess_resp.get("result"))
+            if not entries:
+                return None, {}, "no-models-offered"
+            return [mid for mid, _ in entries], dict(entries), ""
     finally:
         if proc is not None:
             if proc.stdin is not None and not proc.stdin.closed:
@@ -3682,7 +3863,7 @@ def run_doctor(
                         f"account[{index}] lane={fp} models-refresh-blocked ({violation})"
                     )
                     continue
-                models, err_reason = _probe_lane_models(
+                models, model_names, err_reason = _probe_lane_models(
                     launcher,
                     home,
                     label,
@@ -3694,6 +3875,7 @@ def run_doctor(
                         home,
                         label,
                         models,
+                        names=model_names,
                         state_path=layout["state_path"],
                     )
                     lines.append(
@@ -3838,11 +4020,11 @@ def main(relay_guard: Any = None) -> int:
                 failure = _classify_json_error(line)
                 if failure:
                     _mark_failure(bound_home, bound_label, failure[0], failure[1])
-                model_relay.after(line, bound_home, bound_label)
+                line = model_relay.after(line, bound_home, bound_label)
                 sys.stdout.write(owner_relay.after(line, bound_home, bound_label))
                 sys.stdout.flush()
                 continue
-            model_relay.after(line, bound_home, bound_label)
+            line = model_relay.after(line, bound_home, bound_label)
             out_lines = relay_guard.on_upstream_stdout(
                 line,
                 bound_home,

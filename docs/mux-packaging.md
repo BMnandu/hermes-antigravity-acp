@@ -101,6 +101,26 @@ capability cache stored inside `acp-mux-state.json` (`models` and
   prompt) to populate `models` and `models_observed_at` up front while
   keeping output free of account labels or credentials.
 
+### Fleet-wide picker surface (`session/new` widening)
+
+Vendor model entitlements flap per request and per account (the same
+account can offer different model lists minutes apart), so a picker fed
+by one bound lane flickers. The mux therefore widens the model surfaces
+of each `session/new` response (`configOptions` model options and
+`models.availableModels`) with the fleet capability union: every
+`(id, name)` cached in `model_names`/`models` by any healthy lane whose
+`models_observed_at` is fresher than `MODEL_CAPABILITY_STALE_SECONDS`
+(24h). Lanes in cooldown and per-lane `excluded_models` never
+contribute. Server-authored entries — ids, names, and the current
+selection — are relayed untouched; only missing union members are
+appended, so the bound lane's live catalog always wins.
+
+This is the only relayed-message rewrite the mux performs. It changes
+what the picker can OFFER; it never changes routing: selecting a model
+still flows through the `ACP_MUX_MODEL` pre-filter above, and a model no
+lane actually serves anymore fails as model-unsupported, evicting it
+from that lane's cache (and with it, from the union).
+
 ## Status (doctor)
 
 ```sh

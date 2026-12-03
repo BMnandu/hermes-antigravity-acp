@@ -1750,3 +1750,339 @@ def test_relay_passive_refresh_and_selective_model_eviction_without_quarantine(
     persisted2 = json.loads(state.read_text(encoding="utf-8"))
     rec_a2 = persisted2["accounts"][_health_key("a", a)]
     assert "fake-model-added" in rec_a2["models"]
+
+
+def _union_fixture(tmp_path, observed_at):
+    """Two-lane registry; lane b holds a fresh cached capability set, lane a is live."""
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    fake = tmp_path / "fake_acp_union.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "MODEL_OPTION = {'id': 'model', 'category': 'model', 'currentValue': 'fake-model-local',\n"
+        "                'options': [{'value': 'fake-model-local', 'name': 'Fake Model Local'}]}\n"
+        "MODELS = {'currentModelId': 'fake-model-local', 'availableModels':\n"
+        "          [{'modelId': 'fake-model-local', 'name': 'Fake Model Local'}]}\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-1', 'configOptions': [MODEL_OPTION], 'models': MODELS,\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(a), "label": "a", "priority": 0},
+                    {"home": str(b), "label": "b", "priority": 0},
+                ]
+            }
+        )
+    )
+    state.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("b", b): {
+                        "models": ["fake-model-shared", "fake-model-remote"],
+                        "model_names": {
+                            "fake-model-shared": "Fake Model Shared",
+                            "fake-model-remote": "Fake Model Remote",
+                        },
+                        "models_observed_at": observed_at,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(tmp_path / "mux.log"),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+        }
+    )
+    return env, state
+
+
+def _session_new_response(stdout: str) -> dict:
+    for line in stdout.splitlines():
+        try:
+            payload = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("id") == 2:
+            return payload
+    raise AssertionError(f"no session/new response in stdout: {stdout!r}")
+
+
+@pytest.mark.parametrize(
+    "entry_script",
+    ["acp_mux.py", "antigravity-acp-mux.py"],
+)
+def test_session_new_picker_surface_widened_to_fleet_union(tmp_path, entry_script):
+    env, state = _union_fixture(tmp_path, time.time())
+    requests = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            "",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / entry_script)],
+        input=requests,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    resp = _session_new_response(res.stdout)
+    option = next(
+        opt
+        for opt in resp["result"]["configOptions"]
+        if opt.get("category") == "model"
+    )
+    values = [entry["value"] for entry in option["options"]]
+    assert values[0] == "fake-model-local"
+    assert {"value": "fake-model-shared", "name": "Fake Model Shared"} in option["options"]
+    assert {"value": "fake-model-remote", "name": "Fake Model Remote"} in option["options"]
+    assert option["currentValue"] == "fake-model-local"
+    available = {
+        entry["modelId"]: entry for entry in resp["result"]["models"]["availableModels"]
+    }
+    assert available["fake-model-remote"]["name"] == "Fake Model Remote"
+    assert resp["result"]["models"]["currentModelId"] == "fake-model-local"
+    persisted = json.loads(state.read_text(encoding="utf-8"))
+    bound = next(
+        record
+        for key, record in persisted["accounts"].items()
+        if record.get("model_names", {}).get("fake-model-local")
+    )
+    assert bound["model_names"]["fake-model-local"] == "Fake Model Local"
+
+
+def test_fleet_model_union_skips_cooldown_stale_and_excluded(env):
+    now = 1_000_000.0
+    state_path = Path(acp_mux.STATE_PATH)
+    homes = {name: str(env / name) for name in ("fresh", "cooling", "stale", "mix")}
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("fresh", homes["fresh"]): {
+                        "models": ["fake-model-fresh"],
+                        "model_names": {"fake-model-fresh": "Fresh One"},
+                        "models_observed_at": now - 60,
+                    },
+                    _health_key("cooling", homes["cooling"]): {
+                        "models": ["fake-model-cooling"],
+                        "models_observed_at": now - 60,
+                        "cooldown_until": now + 300,
+                    },
+                    _health_key("stale", homes["stale"]): {
+                        "models": ["fake-model-stale"],
+                        "models_observed_at": (
+                            now - acp_mux.MODEL_CAPABILITY_STALE_SECONDS - 1
+                        ),
+                    },
+                    _health_key("mix", homes["mix"]): {
+                        "models": ["fake-model-kept", "fake-model-dropped"],
+                        "excluded_models": ["fake-model-dropped"],
+                        "models_observed_at": now - 10,
+                    },
+                },
+                "affinities": {},
+            }
+        )
+    )
+    union = dict(acp_mux._fleet_model_union(now))
+    assert set(union) == {"fake-model-fresh", "fake-model-kept"}
+    assert union["fake-model-fresh"] == "Fresh One"
+    assert acp_mux._evict_account_model(homes["fresh"], "fresh", "fake-model-fresh", now=now)
+    record = json.loads(state_path.read_text(encoding="utf-8"))["accounts"][
+        _health_key("fresh", homes["fresh"])
+    ]
+    assert "fake-model-fresh" not in record.get("model_names", {})
+
+
+def test_rewrite_session_new_models_preserves_live_surface(env):
+    now = 1_000_000.0
+    cached_home = str(env / "cached")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cached", cached_home): {
+                        "models": ["fake-model-extra"],
+                        "model_names": {"fake-model-extra": "Extra One"},
+                        "models_observed_at": now - 5,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-local",
+                    "options": [{"value": "fake-model-local", "name": "Local One"}],
+                }
+            ],
+        },
+    }
+    rewritten = acp_mux._rewrite_session_new_models(payload, now)
+    assert rewritten is not None
+    option = json.loads(rewritten)["result"]["configOptions"][0]
+    assert option["currentValue"] == "fake-model-local"
+    assert option["options"][0]["value"] == "fake-model-local"
+    assert {"value": "fake-model-extra", "name": "Extra One"} in option["options"]
+    untouched = {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {"stopReason": "end_turn"},
+    }
+    assert acp_mux._rewrite_session_new_models(untouched, now) is None
+
+
+def test_model_capability_relay_discards_errored_session_new_id(env):
+    now = time.time()
+    cached_home = str(env / "cached")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cached", cached_home): {
+                        "models": ["fake-model-extra"],
+                        "model_names": {"fake-model-extra": "Extra One"},
+                        "models_observed_at": now - 5,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    relay = acp_mux._ModelCapabilityRelay()
+    relay.before({"jsonrpc": "2.0", "id": 42, "method": "session/new", "params": {}})
+    err_line = json.dumps(
+        {"jsonrpc": "2.0", "id": 42, "error": {"code": -32000, "message": "failed"}}
+    ) + "\n"
+    assert relay.after(err_line, str(env / "live"), "live") == err_line
+    assert 42 not in relay._new_session_ids
+
+    # A subsequent non-session/new response reusing id=42 must not be rewritten.
+    relay.before({"jsonrpc": "2.0", "id": 42, "method": "session/load", "params": {}})
+    follow_line = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "result": {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "fake-model-local",
+                        "options": [{"value": "fake-model-local"}],
+                    }
+                ]
+            },
+        }
+    ) + "\n"
+    out = relay.after(follow_line, str(env / "live"), "live")
+    assert out == follow_line
+    opts = json.loads(out)["result"]["configOptions"][0]["options"]
+    assert [entry["value"] for entry in opts] == ["fake-model-local"]
+
+
+def test_rewrite_session_new_models_deduplicates_config_options_groups(env):
+    now = 1_000_000.0
+    cached_home = str(env / "cached")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cached", cached_home): {
+                        "models": ["fake-model-grouped", "fake-model-missing"],
+                        "model_names": {
+                            "fake-model-grouped": "Grouped One",
+                            "fake-model-missing": "Missing One",
+                        },
+                        "models_observed_at": now - 5,
+                    }
+                },
+                "affinities": {},
+            }
+        )
+    )
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-local",
+                    "options": [{"value": "fake-model-local", "name": "Local One"}],
+                    "groups": [
+                        {
+                            "group": "grouped",
+                            "options": [
+                                {"value": "fake-model-grouped", "name": "Grouped One"}
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    rewritten = acp_mux._rewrite_session_new_models(payload, now)
+    assert rewritten is not None
+    option = json.loads(rewritten)["result"]["configOptions"][0]
+    values = [entry["value"] for entry in option["options"]]
+    assert values == ["fake-model-local", "fake-model-missing"]
+    assert "fake-model-grouped" not in values
+    assert option["groups"][0]["options"] == [
+        {"value": "fake-model-grouped", "name": "Grouped One"}
+    ]
