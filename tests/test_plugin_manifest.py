@@ -135,7 +135,8 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
 # `plugin_validate_core_override._hermes_top_level`), taken as the union over
 # the audited refs v0.21.6, v0.23.0, v0.23.1, main@67664e23 on 2026-11-12,
 # plus the two newly reported root modules at main@422ad186 on 2026-11-14,
-# plus the two tools/ split packages at main@83345f8d on 2026-12-01 (#130).
+# plus the two tools/ split packages at main@83345f8d on 2026-12-01 (#130),
+# plus the three tools/ split packages at main@c6a0c369 on 2026-12-03.
 # The credential-free lane has no Core checkout, so the sync check lives in
 # tests/test_upstream_hermes_runtime_contracts.py: in both upstream CI lanes
 # the installed Core's own namespaces must stay inside this snapshot. A new
@@ -144,7 +145,7 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
 # this scan targets one plugin file with no third-party name collisions).
 
 HERMES_TOP_LEVEL_SNAPSHOT = frozenset({
-    "acp_adapter", "agent", "batch_runner", "browser", "cli",
+    "acp_adapter", "agent", "approval", "batch_runner", "bots", "browser", "cli",
     "cron", "evals", "gateway", "hermes_agent",
     "hermes_bootstrap", "hermes_cli", "hermes_constants", "hermes_constants_scratch",
     "hermes_constants_scratch_detach", "hermes_constants_scratch_stuck", "hermes_dir_acl", "hermes_logging",
@@ -181,7 +182,7 @@ HERMES_TOP_LEVEL_SNAPSHOT = frozenset({
     "session_retention", "session_rules", "sqlite_support",
     "storage_errors", "storage_limits", "storage_user_copy",
     "plugins", "pm", "providers", "registration_lifecycle",
-    "run_agent", "speech", "tests", "tools", "toolset_distributions",
+    "run_agent", "speech", "terminal_backends", "tests", "tools", "toolset_distributions",
     "toolsets", "trajectory_compressor", "tui_gateway", "utils",
 })
 
