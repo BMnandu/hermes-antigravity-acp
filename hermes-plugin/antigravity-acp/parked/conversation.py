@@ -177,20 +177,46 @@ def _normalize_schema_types(node: Any) -> Any:
     "string"}]}``); the parked bridge reads the raw registry schema, so the
     rewrite is repeated here rather than importing Core internals.
 
-    ``["X", "null"]`` collapses to ``{"type": "X"}``; several non-null kinds
-    become ``anyOf``.  An all-``null`` (or empty) array drops the key.
+    Duplicate kinds deduplicate; ``["X", "null"]`` collapses to ``{"type":
+    "X"}``; several distinct non-null kinds become ``anyOf``.  An all-``null``
+    (or empty) array drops the key.  Where a produced union would replace an
+    ``anyOf`` already on the node, BOTH constraints are kept under ``allOf``
+    (appended to an existing ``allOf``) regardless of key order.  A sibling
+    ``items`` moves into the union's ``{"type": "array"}`` branch, since
+    JSON-Schema applies ``items`` to array instances only.  Input containers
+    are never mutated.
     """
     if isinstance(node, dict):
         out: dict[str, Any] = {}
+        union: list[str] | None = None
         for key, value in node.items():
             if key == "type" and isinstance(value, list):
-                kinds = [k for k in value if isinstance(k, str) and k != "null"]
+                kinds = list(dict.fromkeys(k for k in value if isinstance(k, str) and k != "null"))
                 if len(kinds) == 1:
                     out["type"] = kinds[0]
-                elif kinds:
-                    out["anyOf"] = [{"type": k} for k in kinds]
+                elif len(kinds) > 1:
+                    union = kinds
                 continue
             out[key] = _normalize_schema_types(value)
+        if union is not None:
+            branches: list[dict[str, Any]] = [{"type": k} for k in union]
+            if "array" in union and "items" in out:
+                # ``items`` constrains array instances only: attach it to that branch.
+                items = out.pop("items")
+                for branch in branches:
+                    if branch["type"] == "array":
+                        branch["items"] = items
+            if "anyOf" in out:
+                # Keep both constraints alive whichever order the keys arrived in.
+                combined: list[Any] = []
+                existing_all = out.pop("allOf", None)
+                if isinstance(existing_all, list):
+                    combined.extend(existing_all)
+                combined.append({"anyOf": out.pop("anyOf")})
+                combined.append({"anyOf": branches})
+                out["allOf"] = combined
+            else:
+                out["anyOf"] = branches
         return out
     if isinstance(node, list):
         return [_normalize_schema_types(item) for item in node]

@@ -9,6 +9,8 @@ the parked bridge reads the raw registry schema, so ``mcp_tools`` repeats the
 rewrite instead of importing Core internals.
 """
 
+import copy
+
 from antigravity_acp_mcp.conversation import mcp_tools
 
 
@@ -53,3 +55,54 @@ def test_no_input_schema_ever_keeps_an_array_type():
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)
+
+
+def test_empty_type_array_drops_the_key():
+    out = _schema({"type": "object", "properties": {"x": {"type": []}}})
+    assert out["properties"]["x"] == {}
+
+
+def test_duplicate_kinds_collapse_to_one_type():
+    out = _schema({"type": "object", "properties": {
+        "a": {"type": ["string", "string"]},
+        "b": {"type": ["string", "string", "null"]}}})
+    assert out["properties"]["a"] == {"type": "string"}
+    assert out["properties"]["b"] == {"type": "string"}
+
+
+def test_existing_any_of_survives_a_type_union_in_either_key_order():
+    new_union = {"anyOf": [{"type": "number"}, {"type": "string"}]}
+    expected = {"allOf": [{"anyOf": [{"type": "object"}]}, new_union]}
+    assert _schema({"type": ["number", "string"], "anyOf": [{"type": "object"}]}) == expected
+    assert _schema({"anyOf": [{"type": "object"}], "type": ["number", "string"]}) == expected
+
+
+def test_existing_any_of_and_all_of_are_both_extended():
+    out = _schema({"type": ["number", "string"], "anyOf": [{"type": "object"}],
+                   "allOf": [{"minLength": 1}]})
+    assert out == {"allOf": [{"minLength": 1}, {"anyOf": [{"type": "object"}]},
+                             {"anyOf": [{"type": "number"}, {"type": "string"}]}]}
+
+
+def test_items_moves_into_the_array_branch_of_the_union():
+    out = _schema({"type": ["array", "string"], "items": {"type": "number"}})
+    assert out == {"anyOf": [{"type": "array", "items": {"type": "number"}},
+                             {"type": "string"}]}
+
+
+def test_nested_items_are_normalized_before_moving_into_the_array_branch():
+    out = _schema({"type": ["array", "string"],
+                   "items": {"type": ["array", "null"], "items": {"type": "number"}}})
+    assert out == {"anyOf": [{"type": "array",
+                              "items": {"type": "array", "items": {"type": "number"}}},
+                             {"type": "string"}]}
+
+
+def test_input_is_never_mutated():
+    params = {"type": "object", "properties": {
+        "x": {"type": ["array", "string"], "items": {"type": ["array", "null"]}},
+        "y": {"type": ["number", "string"], "anyOf": [{"type": "object"}],
+              "allOf": [{"minLength": 1}]}}}
+    before = copy.deepcopy(params)
+    _schema(params)
+    assert params == before
