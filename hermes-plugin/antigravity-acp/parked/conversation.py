@@ -165,6 +165,38 @@ class StepTimeout(ProviderError):
     """No ACP activity for a whole model step."""
 
 
+def _normalize_schema_types(node: Any) -> Any:
+    """Rewrite JSON-Schema ``type`` arrays into shapes agy's Go parser accepts.
+
+    agy_acp_server 1.5.2 unmarshals every MCP ``inputSchema`` node into a Go
+    struct whose ``type`` field is a plain string, so a spec-legal union such as
+    ``"type": ["number", "string"]`` aborts the whole session with ``Agent
+    execution error: json: cannot unmarshal array into Go struct field .type of
+    type string``.  Hermes' own tool-schema sanitizer already rewrites that shape
+    for its provider payloads (``{"anyOf": [{"type": "number"}, {"type":
+    "string"}]}``); the parked bridge reads the raw registry schema, so the
+    rewrite is repeated here rather than importing Core internals.
+
+    ``["X", "null"]`` collapses to ``{"type": "X"}``; several non-null kinds
+    become ``anyOf``.  An all-``null`` (or empty) array drops the key.
+    """
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for key, value in node.items():
+            if key == "type" and isinstance(value, list):
+                kinds = [k for k in value if isinstance(k, str) and k != "null"]
+                if len(kinds) == 1:
+                    out["type"] = kinds[0]
+                elif kinds:
+                    out["anyOf"] = [{"type": k} for k in kinds]
+                continue
+            out[key] = _normalize_schema_types(value)
+        return out
+    if isinstance(node, list):
+        return [_normalize_schema_types(item) for item in node]
+    return node
+
+
 _MODEL_UNSUPPORTED_RE = re.compile(
     r"(?:"
     r"\b(?:unsupported|unknown|unavailable|disallowed)[_ -]+model\b"
@@ -234,7 +266,8 @@ def mcp_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
             continue
         seen.add(fn["name"])
         params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object"}
-        out.append({"name": fn["name"], "description": str(fn.get("description") or ""), "inputSchema": params})
+        out.append({"name": fn["name"], "description": str(fn.get("description") or ""),
+                    "inputSchema": _normalize_schema_types(params)})
     return out
 
 
