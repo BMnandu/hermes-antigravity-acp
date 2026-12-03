@@ -477,6 +477,36 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      # The install step below dominates this job: uv re-resolves and
+      # source-compiles packages with no win_arm64 + Python 3.14 wheels, and
+      # the pm tool store (PortableGit, uv, Python, Node under
+      # acp-hermes\tools) is re-downloaded every run. Cache BOTH under their
+      # default paths — HERMES_RUNTIME_DIR stays default so later steps'
+      # `$env:HERMES_HOME\tools\python-*\python.exe` references keep working.
+      # pm ignores any ambient UV_CACHE_DIR (pm/environment.py strips UV_*
+      # and re-pins UV_CACHE_DIR to get_default_hermes_root()/cache/uv), so
+      # the cached uv path must be $HERMES_HOME\cache\uv — and this job's
+      # HERMES_HOME is $RUNNER_TEMP\acp-hermes (set by the install step).
+      # The weekly rotation key bounds a poisoned-cache regression to one
+      # week.
+      - name: Configure cache paths and weekly rotation key
+        id: uv-cache-meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uvCache = Join-Path $env:RUNNER_TEMP 'acp-hermes\cache\uv'
+          $now = (Get-Date).ToUniversalTime()
+          $week = $now.ToString('yyyy-MM') + '-w' + [int][Math]::Ceiling($now.Day / 7.0)
+          "week=$week" | Add-Content -Path $env:GITHUB_OUTPUT
+          "uv_cache=$uvCache" | Add-Content -Path $env:GITHUB_OUTPUT
+          "tools_store=$(Join-Path $env:RUNNER_TEMP 'acp-hermes\tools')" | Add-Content -Path $env:GITHUB_OUTPUT
+      - name: Cache uv downloads, compiled arm64 wheels, and pm tool store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.uv-cache-meta.outputs.uv_cache }}
+            ${{ steps.uv-cache-meta.outputs.tools_store }}
+          key: pm-uv-tools-win-arm64-${{ steps.uv-cache-meta.outputs.week }}-${{ hashFiles('.python-version') }}
       - name: Install official Hermes without interactive setup
         shell: pwsh
         run: |
