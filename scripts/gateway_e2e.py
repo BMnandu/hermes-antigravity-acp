@@ -283,7 +283,10 @@ class Run:
                                          data=json.dumps(body).encode() if body is not None else None,
                                          headers=headers, method=method)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=3) as response:
+        # Core v0.23.6 (db51c6509a) resolves plugin platform entries synchronously on the
+        # event loop during startup watch init; combined with gateway_cli_envelope audit/profile
+        # instrumentation on 2-CPU containers, cold imports can stall HTTP responses past 3s.
+        with opener.open(request, timeout=10) as response:
             return json.loads(response.read(1024 * 1024))
 
     def wait(self, predicate, detail: str):

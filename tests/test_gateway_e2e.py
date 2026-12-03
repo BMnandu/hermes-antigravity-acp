@@ -454,5 +454,23 @@ class GatewayCleanupObservationTests(unittest.TestCase):
                 child.wait()
 
 
+
+class GatewayRunHttpTests(unittest.TestCase):
+    def test_http_uses_ten_second_socket_timeout(self):
+        run = object.__new__(gateway.Run)
+        run.port = 12345
+        run.key = "fixture-key"
+        response = Mock()
+        response.read.return_value = b"{\"ok\": true}"
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        opener = Mock()
+        opener.open.return_value = response
+        with patch.object(gateway.urllib.request, "build_opener", return_value=opener):
+            result = run.http("GET", "/p/phasec/v1/runs/r1")
+        self.assertEqual({"ok": True}, result)
+        self.assertEqual(10, opener.open.call_args.kwargs["timeout"])
+
+
 if __name__ == "__main__":
     unittest.main()
