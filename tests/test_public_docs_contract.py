@@ -108,7 +108,7 @@ def test_standalone_and_catalog_install_routes_are_distinct() -> None:
     quick = _section(readme, "## 5-minute Quick Start")
     assert "hermes plugins install" not in quick, "the Quick Start is the standalone route"
     install_paths = _section(readme, "## Installation paths")
-    catalog = install_paths.split("**Catalog path (Linux)", 1)[1]
+    catalog = install_paths.split("**Catalog path (Linux, macOS, Windows)", 1)[1]
     assert catalog.index("hermes plugins install antigravity-acp-provider") < catalog.index(
         "python3 scripts/install_official.py"
     )
@@ -837,5 +837,3 @@ def test_runtime_scoped_google_traffic_statements_are_accepted(
     statement: str,
 ) -> None:
     assert _unscoped_google_traffic_groups(statement) == set(), statement
-
-
