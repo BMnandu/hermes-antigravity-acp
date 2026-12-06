@@ -16,11 +16,14 @@ from .acp_connection import AcpConnection
 from .conversation import (
     Conversation,
     Registry,
+    _env_number,
 )
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
 THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xhigh; overrides reasoning_effort
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"  # issue #116; 0..2 (Conversation clamps), default 1
+INITIALIZE_TIMEOUT_SECONDS = 60.0  # cold agy startup under host load can exceed 30s (matches discover_models)
+INITIALIZE_TIMEOUT_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS"
 _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high",
                        "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh"}
 
@@ -80,7 +83,7 @@ def _spawn_factory(command: str, args: list[str]):
         conn = AcpConnection(command, args, cwd, mux_env=mux_env or None)
         try:
             conn.start()
-            conn.initialize()
+            conn.initialize(timeout=_env_number(INITIALIZE_TIMEOUT_ENV, INITIALIZE_TIMEOUT_SECONDS, minimum=1.0))
         except BaseException:
             conn.close()  # never leak a child whose handshake failed
             raise

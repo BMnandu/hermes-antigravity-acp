@@ -24,6 +24,8 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
+import os
 import queue
 import re
 import secrets
@@ -66,9 +68,27 @@ from .session import AcpSession, new_session
 
 logger = logging.getLogger(__name__)
 
-STEP_DEADLINE_SECONDS = 90.0  # per model step (no ACP activity); no _await runs while Hermes executes a tool
+STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
 COLLECT_WINDOW_SECONDS = 0.3  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
+MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
+# agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
+# Recycling the warm child after a few session opens bounds RSS while normal continue/resume_held stays on 1 child.
+MAX_SESSIONS_PER_CONN = 3
+STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
+IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
+MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
+MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
+
+
+def _env_number(name: str, default: float, *, minimum: float) -> float:
+    """Operator override read per call; garbage, non-finite or values below ``minimum`` fall back to the default."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= minimum else default
 GUARD_TEXT = "already executed; its result is in the conversation above"
 NUDGE_TEXT = ("Your last reply was only {reply!r}, which looks cut off. Reply again with your complete answer to the "
               "user's latest request.")
@@ -831,12 +851,12 @@ def _inflight_view(messages: list[dict[str, Any]]) -> TurnView:
 
 class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
-                 step_deadline: float = STEP_DEADLINE_SECONDS, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
+                 step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
                  max_failovers: int = 1, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
-                 fence: str | None = None):
+                 fence: str | None = None, max_sessions_per_conn: int | None = None):
         self.key = key
         self._spawn = spawn  # (key, cwd[, model=...]) -> started + initialized AcpConnection
         try:
@@ -849,7 +869,11 @@ class Conversation:
             self._spawn_accepts_model = False
         self._conn_model = ""
         self.stateless = stateless
-        self.step_deadline = step_deadline
+        self.step_deadline = (
+            float(step_deadline)
+            if step_deadline is not None
+            else _env_number(STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS, minimum=1.0)
+        )
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
         self.collect_window = max(0.0, float(collect_window))
@@ -873,6 +897,8 @@ class Conversation:
         self.gen = 0
         self.retire_reason = ""
         self.conn: AcpConnection | None = initial_conn
+        self._max_sessions_per_conn_override = max_sessions_per_conn
+        self._conn_sessions = 0
         self.server: ParkedMcpServer | None = None
         self.session: AcpSession | None = None
         self.prompt_thread: threading.Thread | None = None
@@ -1118,7 +1144,7 @@ class Conversation:
                 retired_session = self.session
                 retired_usage = self._retire("cancelled")
                 self.closed = True
-                conn, self.conn = self.conn, None
+                conn, self.conn, self._conn_sessions = self.conn, None, 0
                 cwd, owns_cwd = self.cwd, self._owns_cwd
         try:
             if conn is not None:
@@ -1138,7 +1164,7 @@ class Conversation:
             self.closed = True
             retired_session = self.session
             retired_usage = self._retire("close")
-            conn, self.conn = self.conn, None
+            conn, self.conn, self._conn_sessions = self.conn, None, 0
         try:
             if conn is not None:
                 conn.close()
@@ -1156,18 +1182,36 @@ class Conversation:
 
     # ---- session lifecycle -----------------------------------------------------------------------------------
 
+    def _max_sessions_per_conn(self) -> int:
+        if self._max_sessions_per_conn_override is not None:
+            return max(1, int(self._max_sessions_per_conn_override))
+        return max(1, int(_env_number(MAX_SESSIONS_PER_CONN_ENV, MAX_SESSIONS_PER_CONN, minimum=1.0)))
+
     def _connection(self, model: str | None = None) -> AcpConnection:
         req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
         with self._spawn_lock:
+            max_sessions = self._max_sessions_per_conn()
             with self.lock:
                 conn = self.conn
                 model_changed = self._spawn_accepts_model and req_model != self._conn_model
-            if conn is not None and not conn.exited and not model_changed:
+                opened = self._conn_sessions
+                recycle = (conn is not None and not conn.exited and not model_changed
+                           and opened >= max_sessions)
+                if recycle:
+                    self.conn = None
+                    self._conn_sessions = 0
+            if conn is not None and not conn.exited and not model_changed and not recycle:
                 return conn
             if conn is not None:
+                if recycle:
+                    logger.info(
+                        "acp-mcp: recycling warm agy child after %d session(s) (limit=%d)",
+                        opened, max_sessions,
+                    )
                 with self.lock:
                     if self.conn is conn:
                         self.conn = None
+                        self._conn_sessions = 0
                 conn.close()
             if self._spawn_accepts_model:
                 conn = self._spawn(self.key, self.cwd, model=req_model or None)
@@ -1177,6 +1221,7 @@ class Conversation:
                 if not self.closed:
                     self.conn = conn
                     self._conn_model = req_model
+                    self._conn_sessions = 0
                     return conn
             conn.close()  # the conversation was closed while this child was spawning (e.g. a cancelled guest)
             raise CancelledByUser("conversation closed while starting Antigravity")
@@ -1195,6 +1240,9 @@ class Conversation:
             session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
                                   thinking=thinking)
         except Exception as exc:
+            with self.lock:
+                if self.conn is conn:
+                    self._conn_sessions += 1
             server.close()
             failure = _provider_failure_class(exc)
             if failure == "model-unsupported":
@@ -1221,6 +1269,8 @@ class Conversation:
             raise
         abort: BaseException | None = None
         with self.lock:
+            if self.conn is conn:
+                self._conn_sessions += 1
             if self.gen != gen or token.is_set():  # cancelled or superseded while opening
                 abort = CancelledByUser("request cancelled") if token.is_set() else ProviderError(
                     "superseded by a newer request")
@@ -1465,7 +1515,7 @@ class Conversation:
                 retired_usage = self._retire(reason)
             conn = None
             if drop_conn or (self.conn is not None and self.conn.exited):
-                conn, self.conn = self.conn, None
+                conn, self.conn, self._conn_sessions = self.conn, None, 0
         if conn is not None:
             if prompt_thread is not None and prompt_thread is not threading.current_thread() and not conn.exited:
                 prompt_thread.join(timeout=0.5)
@@ -1630,24 +1680,48 @@ class Conversation:
 
 
 class Registry:
-    """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped."""
+    """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
-    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float = IDLE_TTL_SECONDS,
-                 max_failovers: int = 1):
+    Every conversation keeps one warm agy child between turns. Without a process-wide bound, every distinct
+    Hermes conversation (each cron run, each delegated child, each chat) parked its own child for the whole
+    idle TTL, and a busy gateway accumulated them until the cgroup OOM-killed it. Idle conversations are
+    therefore reaped after the TTL and, beyond ``max_idle_warm`` children, least-recently-used first. A
+    conversation in the middle of a turn (``live``: a step running or tool calls handed to Hermes) is never
+    reaped. Reaping happens on the next ``get()``, so it bounds accumulation, not simultaneous activity.
+    """
+
+    def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
+                 max_idle_warm: int | None = None, max_failovers: int = 1):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
+        self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+
+    def _limits(self) -> tuple[float, int]:
+        ttl = self._idle_ttl if self._idle_ttl is not None else _env_number(
+            IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0)
+        cap = self._max_idle_warm if self._max_idle_warm is not None else int(_env_number(
+            MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0.0))
+        return ttl, max(0, cap)
 
     def get(self, key: str) -> Conversation:
         if not key:
             return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
         now = time.monotonic()
+        ttl, cap = self._limits()
         with self._lock:
             idle = [k for k, c in self._conversations.items()
-                    if k != key and not c.live and not c.closed and now - c.last_used > self._idle_ttl]
+                    if k != key and not c.live and not c.closed and now - c.last_used > ttl]
             reaped = [self._conversations.pop(k) for k in idle]
+            warm_idle = sorted(
+                ((c.last_used, k) for k, c in self._conversations.items()
+                 if k != key and not c.live and not c.closed and c.conn is not None),
+            )
+            # At most ``cap`` idle warm children besides the conversation being served now.
+            for _, k in warm_idle[:max(0, len(warm_idle) - cap)]:
+                reaped.append(self._conversations.pop(k))
             conv = self._conversations.get(key)
             if conv is not None and conv.closed:
                 # A cancelled conversation is terminal: its warm child is already
@@ -1659,6 +1733,9 @@ class Registry:
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers)
+        if reaped:
+            logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
+                        len(reaped), ttl, cap)
         for c in reaped:
             c.close()
         return conv

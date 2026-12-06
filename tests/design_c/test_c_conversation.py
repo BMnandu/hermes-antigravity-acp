@@ -1262,3 +1262,192 @@ def test_failed_handshake_and_discover_models_reap_wrapper_descendants(tmp_path,
         assert h._wait_until(lambda: all(not h._pid_alive(p) for p in pids2), timeout=5.0)
     finally:
         h._cleanup_state(s2, pids2)
+
+
+def test_registry_caps_idle_warm_children_across_conversations(tmp_path, monkeypatch):
+    """Each Hermes conversation parks one warm agy child between turns. Distinct conversations (cron runs,
+    delegated children) must not accumulate children for the whole idle TTL: beyond the process-wide cap the
+    least-recently-used idle ones are reaped, and a conversation mid-turn is never touched."""
+    from dataclasses import replace
+
+    from antigravity_acp_mcp.conversation import IDLE_TTL_ENV, MAX_IDLE_WARM, MAX_IDLE_WARM_ENV, Registry
+
+    assert MAX_IDLE_WARM == 4
+    behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "r.log"), "new_delay": 0})
+    conns: dict[str, AcpConnection] = {}
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        conns[key] = conn
+        return conn
+
+    monkeypatch.setenv(MAX_IDLE_WARM_ENV, "2")
+    monkeypatch.delenv(IDLE_TTL_ENV, raising=False)
+    reg = Registry(spawn)  # default (long) idle TTL: only the cap can reap here
+    try:
+        convs = {}
+        for key in ("k1", "k2", "k3"):
+            convs[key] = reg.get(key)
+            convs[key].run([SYS, {"role": "user", "content": key}], [], "m")
+            time.sleep(0.01)
+        convs["k1"].view = replace(convs["k1"].view, live=True)  # mid-turn: tool calls handed to Hermes
+        reg.get("k4")
+        assert not convs["k1"].closed and conns["k1"]._proc.poll() is None
+        assert not convs["k3"].closed and conns["k3"]._proc.poll() is None
+        assert not convs["k2"].closed  # 2 idle warm children (k2, k3) == cap
+        convs["k4"] = reg.get("k4")
+        convs["k4"].run([SYS, {"role": "user", "content": "k4"}], [], "m")
+        convs["k1"].view = replace(convs["k1"].view, live=False)
+        reg.get("k5")  # idle warm now k1, k2, k3, k4 -> the two least recently used go
+        assert convs["k1"].closed and convs["k2"].closed
+        assert conns["k1"]._proc.poll() is not None and conns["k2"]._proc.poll() is not None
+        assert not convs["k3"].closed and not convs["k4"].closed
+
+        # Invalid/non-finite env values fall back to default MAX_IDLE_WARM (4) and IDLE_TTL_SECONDS (1800).
+        for bad in ("not-a-number", "-1", "nan", "inf"):
+            monkeypatch.setenv(MAX_IDLE_WARM_ENV, bad)
+            monkeypatch.setenv(IDLE_TTL_ENV, bad)
+            assert reg._limits() == (1800.0, 4)
+
+        # Operator override for IDLE_TTL_ENV reaps expired idle conversations on next get().
+        monkeypatch.setenv(MAX_IDLE_WARM_ENV, "10")
+        monkeypatch.setenv(IDLE_TTL_ENV, "0.02")
+        time.sleep(0.05)
+        reg.get("k6")
+        assert convs["k3"].closed and convs["k4"].closed
+    finally:
+        reg.close_all()
+
+
+def test_warm_child_recycled_after_max_sessions_per_conn(tmp_path, monkeypatch):
+    from antigravity_acp_mcp.conversation import MAX_SESSIONS_PER_CONN, MAX_SESSIONS_PER_CONN_ENV
+
+    assert MAX_SESSIONS_PER_CONN == 3
+    monkeypatch.setenv(MAX_SESSIONS_PER_CONN_ENV, "2")
+
+    log = tmp_path / "recycle.log"
+    behaviour = json.dumps({
+        "script": [
+            [{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "ok"}],
+            [{"text": "ok"}],
+            [{"text": "ok"}],
+            [{"text": "ok"}],
+        ],
+        "log": str(log),
+    })
+    spawned: list[tuple[AcpConnection, str | None]] = []
+
+    def spawn(key: str, cwd: str, model: str | None = None) -> AcpConnection:
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        spawned.append((conn, model))
+        return conn
+
+    conv = Conversation("k-recycle", spawn, cwd=str(tmp_path))
+    try:
+        # Turn 1 opens session #1 on child #1, then resume_held answers the tool call on the same session/child.
+        msgs = [SYS, {"role": "user", "content": "u1"}]
+        r1 = conv.run(msgs, TOOLS, "fake-model-a")
+        assert len(r1["tool_calls"]) == 1
+        assert len(spawned) == 1 and conv._conn_sessions == 1
+        msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        assert conv.run(msgs, TOOLS, "fake-model-a")["text"] == "ok"
+        assert len(spawned) == 1 and conv._conn_sessions == 1
+        # Continue turns stay on session #1 and never trigger child recycling.
+        msgs += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "u2"}]
+        assert conv.run(msgs, TOOLS, "fake-model-a")["text"] == "ok"
+        msgs += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "u3"}]
+        assert conv.run(msgs, TOOLS, "fake-model-a")["text"] == "ok"
+        assert len(spawned) == 1 and not spawned[0][0].exited and conv._conn_sessions == 1
+
+        # First replay opens session #2 on the SAME child #1 (limit=2).
+        assert conv.run([SYS, {"role": "user", "content": "fresh-2"}], TOOLS, "fake-model-a")["text"] == "ok"
+        assert len(spawned) == 1 and not spawned[0][0].exited
+
+        # Second replay (3rd session open) exceeds limit=2 -> recycles child #1 and spawns child #2.
+        assert conv.run([SYS, {"role": "user", "content": "fresh-3"}], TOOLS, "fake-model-a")["text"] == "ok"
+        assert len(spawned) == 2
+        assert spawned[0][0].exited
+        assert spawned[0][0]._proc is not None and spawned[0][0]._proc.poll() is not None
+        assert conv.conn is spawned[1][0] and not spawned[1][0].exited
+        assert conv._conn_sessions == 1
+
+        # Model change (#135) respawns child #3 and resets the session counter to 0 before opening session #1 on it.
+        assert conv.run([SYS, {"role": "user", "content": "model-b-1"}], TOOLS, "fake-model-b")["text"] == "ok"
+        assert len(spawned) == 3
+        assert spawned[1][0].exited
+        assert spawned[2][1] == "fake-model-b"
+        assert conv._conn_sessions == 1
+
+        # A second replay on fake-model-b stays on child #3 (session #2 of limit=2).
+        assert conv.run([SYS, {"role": "user", "content": "model-b-2"}], TOOLS, "fake-model-b")["text"] == "ok"
+        assert len(spawned) == 3 and not spawned[2][0].exited
+        assert conv._conn_sessions == 2
+    finally:
+        conv.close()
+
+    for bad in ("not-a-number", "0", "-3", "nan", "inf"):
+        monkeypatch.setenv(MAX_SESSIONS_PER_CONN_ENV, bad)
+        c_bad = Conversation("k-bad-sess", spawn, cwd=str(tmp_path))
+        assert c_bad._max_sessions_per_conn() == MAX_SESSIONS_PER_CONN
+
+    c_explicit = Conversation("k-exp-sess", spawn, cwd=str(tmp_path), max_sessions_per_conn=5)
+    assert c_explicit._max_sessions_per_conn() == 5
+
+
+def test_step_deadline_default_and_env_override(tmp_path, monkeypatch):
+    from antigravity_acp_mcp.conversation import STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS
+
+    assert STEP_DEADLINE_SECONDS == 300.0
+    monkeypatch.delenv(STEP_DEADLINE_ENV, raising=False)
+    c_default = Conversation("k-default", lambda k, c: None, cwd=str(tmp_path))
+    assert c_default.step_deadline == 300.0
+
+    monkeypatch.setenv(STEP_DEADLINE_ENV, "420")
+    c_env = Conversation("k-env", lambda k, c: None, cwd=str(tmp_path))
+    assert c_env.step_deadline == 420.0
+
+    c_explicit = Conversation("k-explicit", lambda k, c: None, step_deadline=12.5, cwd=str(tmp_path))
+    assert c_explicit.step_deadline == 12.5
+
+    for bad in ("not-a-number", "0", "-5", "nan", "inf"):
+        monkeypatch.setenv(STEP_DEADLINE_ENV, bad)
+        c_bad = Conversation("k-bad", lambda k, c: None, cwd=str(tmp_path))
+        assert c_bad.step_deadline == STEP_DEADLINE_SECONDS
+
+
+def test_spawn_factory_initialize_timeout_default_and_env_override(tmp_path, monkeypatch):
+    import antigravity_acp_mcp.client as parked_client
+
+    seen_timeouts: list[float | None] = []
+
+    class _FakeConn:
+        def __init__(self, command, args, cwd, mux_env=None):
+            self.closed = False
+
+        def start(self):
+            pass
+
+        def initialize(self, timeout=None):
+            seen_timeouts.append(timeout)
+            return {}
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(parked_client, "AcpConnection", _FakeConn)
+    monkeypatch.delenv(parked_client.INITIALIZE_TIMEOUT_ENV, raising=False)
+    _spawn_factory("fake-cmd", [])("k1", str(tmp_path))
+    assert seen_timeouts[-1] == 60.0
+
+    monkeypatch.setenv(parked_client.INITIALIZE_TIMEOUT_ENV, "95")
+    _spawn_factory("fake-cmd", [])("k2", str(tmp_path))
+    assert seen_timeouts[-1] == 95.0
+
+    for bad in ("0", "-10", "nan", "inf", "garbage"):
+        monkeypatch.setenv(parked_client.INITIALIZE_TIMEOUT_ENV, bad)
+        _spawn_factory("fake-cmd", [])("k3", str(tmp_path))
+        assert seen_timeouts[-1] == 60.0
