@@ -29,10 +29,10 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Standalone | [v0.10.0](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.10.0), ACP server 1.5.2 |
+| Standalone | [v0.11.0](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.11.0), ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v0.23.6 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
-| Catalog (checked 2026-12-05) | Listed for Linux, macOS, and Windows at 0.10.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
+| Catalog (checked 2026-12-06) | Listed for Linux, macOS, and Windows at 0.10.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
 | Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
@@ -45,7 +45,7 @@ No Docker, sudo, account mux, or Hermes fork is needed.
 On Linux or macOS:
 
 ```bash
-git clone --branch v0.10.0 https://github.com/rhgo1749/hermes-antigravity-acp.git
+git clone --branch v0.11.0 https://github.com/rhgo1749/hermes-antigravity-acp.git
 cd hermes-antigravity-acp
 python3 scripts/install_acp.py install
 python3 scripts/install_acp.py status
@@ -65,7 +65,7 @@ hermes plugins validate hermes-plugin/antigravity-acp --install-deps
 
 **What is verified:** the hosted clean-room runs the install and handshake
 route (see [historical evidence](docs/official-server-1.4.4-clean-room-e2e-2026-11-07.md)).
-There is no published end-to-end authentication or inference result for v0.10.0.
+There is no published end-to-end authentication or inference result for v0.11.0.
 
 **Harness behavior (observable, ours):** `verify` requires no credentials, its
 own code reads no credential stores, and the probe sends exactly one
@@ -97,7 +97,7 @@ a provider refusal does not roll back a completed server install.
 
 Do not use `scripts/install_acp.py install` for this step: the combined installer
 would attempt to manage catalog-owned provider files. Use Hermes plugin
-update/remove for those files. The catalog 0.10.0 and standalone 0.10.0 pins
+update/remove for those files. The catalog 0.10.0 and standalone 0.11.0 pins
 both use ACP server 1.5.2; always follow the catalog SHA rather than guessing.
 
 The server-only installer supports `--status`, `--verify`, and `--uninstall`.
@@ -196,6 +196,8 @@ Resolution precedence (strict):
 | `limit_ttl_seconds` | `int` (>0) | `604800` | `HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS` |
 | `trace` | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
 | `trace_silence_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS` |
+
+> **Note (`plugins/model-providers/` manual installs):** Plugins installed via the catalog or `hermes plugins install` (`${HERMES_HOME}/plugins/<id>/`) appear in Hermes Desktop under `Settings > Plugins`. Manual or developer deployments placed under `${HERMES_HOME}/plugins/model-providers/<id>/` may be hidden in Hermes Desktop due to an upstream UI filter treating `model-providers/` entries as built-in providers; in that layout, configure settings via `hermes plugins config`, `${HERMES_HOME}/config.yaml` (`plugins.entries.model-providers/antigravity-acp.settings`), or `HERMES_ANTIGRAVITY_ACP_*` environment variables.
 
 ## Data, permissions, and processes (summary)
 
