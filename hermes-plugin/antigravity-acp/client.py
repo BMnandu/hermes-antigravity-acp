@@ -3772,11 +3772,17 @@ POSTPROCESSING_POLICIES = (POSTPROCESSING_POLICY_AGENT, POSTPROCESSING_POLICY_LL
 # process is parked here and reused by the next session with the same
 # launch identity until an idle TTL expires.  Parked processes are outside
 # ``_active_processes`` so ``close()`` never kills them; ``atexit``, the
-# idle TTL and the per-key pool cap bound their lifetime instead.
+# idle TTL, the per-key pool cap, and the process-wide pool cap bound their
+# lifetime instead.
 _WARM_IDLE_TTL_SECONDS = float(
-    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS", "120")
+    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS", "30")
 )
-_WARM_POOL_MAX_PER_KEY = 4
+_WARM_POOL_MAX_PER_KEY = int(
+    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY", "2")
+)
+_WARM_POOL_MAX_TOTAL = int(
+    os.environ.get("HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL", "6")
+)
 _warm_pool_lock = threading.Lock()
 # key: (command, args tuple, cwd, affinity key) -> list of parked entries.
 # entry: {proc, inbox, stderr_tail, stderr_reader, next_id, idle_since, key}
@@ -3814,6 +3820,28 @@ def _shutdown_warm_pool() -> None:
     for entries in pools:
         for entry in entries:
             _terminate_parked(entry["proc"])
+
+
+def _sweep_warm_pool_locked(
+    now: float, victims: list[dict[str, Any]]
+) -> None:
+    """Evict dead and TTL-expired entries across all pool keys and remove empty buckets."""
+    for pool_key, entries in list(_warm_pool.items()):
+        kept: list[dict[str, Any]] = []
+        for parked in entries:
+            # Non-reaping liveness (issue #25): a dead leader must reach
+            # terminate_process_tree UNREAPED so its owned group can
+            # still be captured and swept.
+            if proc_dead_unreaped(parked["proc"]) or (
+                now - parked["idle_since"] > _WARM_IDLE_TTL_SECONDS
+            ):
+                victims.append(parked)
+            else:
+                kept.append(parked)
+        if kept:
+            _warm_pool[pool_key] = kept
+        else:
+            _warm_pool.pop(pool_key, None)
 
 
 def _drain_parked_inbox(inbox: queue.Queue) -> None:
@@ -4119,22 +4147,40 @@ class AntigravityACPClient:
             # teardown can still capture group ownership and sweep.
             self._release_process(entry["proc"])
             return
-        entry["idle_since"] = time.monotonic()
+        now = time.monotonic()
+        entry["idle_since"] = now
         with self._active_process_lock:
             self._active_processes.discard(entry["proc"])
         victims: list[dict[str, Any]] = []
         with _warm_pool_lock:
-            bucket: list[dict[str, Any]] = []
-            for parked in _warm_pool.get(entry["key"], []):
-                if not proc_dead_unreaped(parked["proc"]):
-                    bucket.append(parked)
-                else:
-                    victims.append(parked)
+            _sweep_warm_pool_locked(now, victims)
+            bucket = _warm_pool.setdefault(entry["key"], [])
             bucket.append(entry)
-            while len(bucket) > _WARM_POOL_MAX_PER_KEY:
-                victims.append(bucket.pop(0))
-            _warm_pool[entry["key"]] = bucket
-            if not _warm_pool_atexit_armed:
+            max_per_key = max(0, _WARM_POOL_MAX_PER_KEY)
+            while len(bucket) > max_per_key:
+                oldest_idx = min(
+                    range(len(bucket)), key=lambda i: bucket[i]["idle_since"]
+                )
+                victims.append(bucket.pop(oldest_idx))
+            if not bucket:
+                _warm_pool.pop(entry["key"], None)
+            max_total = max(0, _WARM_POOL_MAX_TOTAL)
+            total_parked = sum(len(entries) for entries in _warm_pool.values())
+            while total_parked > max_total:
+                oldest_key, oldest_idx, _ = min(
+                    (
+                        (pool_key, idx, parked["idle_since"])
+                        for pool_key, entries in _warm_pool.items()
+                        for idx, parked in enumerate(entries)
+                    ),
+                    key=lambda item: item[2],
+                )
+                oldest_bucket = _warm_pool[oldest_key]
+                victims.append(oldest_bucket.pop(oldest_idx))
+                if not oldest_bucket:
+                    _warm_pool.pop(oldest_key, None)
+                total_parked -= 1
+            if _warm_pool and not _warm_pool_atexit_armed:
                 atexit.register(_shutdown_warm_pool)
                 _warm_pool_atexit_armed = True
         for victim in victims:

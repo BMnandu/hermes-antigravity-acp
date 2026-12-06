@@ -228,6 +228,133 @@ def test_shutdown_terminates_parked_children(fake, tmp_path) -> None:
     assert all(p.poll() is not None for p in procs)
 
 
+def test_warm_pool_defaults_and_env_overrides(monkeypatch) -> None:
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY", raising=False)
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL", raising=False)
+    default_mod = _load_module("agy_client_warm_defaults")
+    assert default_mod._WARM_IDLE_TTL_SECONDS == 30.0
+    assert default_mod._WARM_POOL_MAX_PER_KEY == 2
+    assert default_mod._WARM_POOL_MAX_TOTAL == 6
+
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS", "15")
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY", "3")
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL", "5")
+    override_mod = _load_module("agy_client_warm_env_override")
+    assert override_mod._WARM_IDLE_TTL_SECONDS == 15.0
+    assert override_mod._WARM_POOL_MAX_PER_KEY == 3
+    assert override_mod._WARM_POOL_MAX_TOTAL == 5
+
+
+def test_warm_park_sweeps_expired_and_dead_across_other_keys(
+    fake, tmp_path
+) -> None:
+    module, script, counter = fake
+    client = _client(module, tmp_path, script, counter)
+    with client._session(30.0, affinity_key="conv-expired"):
+        pass
+    with client._session(30.0, affinity_key="conv-dead"):
+        pass
+
+    expired_key = next(k for k in module._warm_pool if k[3] == "conv-expired")
+    dead_key = next(k for k in module._warm_pool if k[3] == "conv-dead")
+    expired_proc = module._warm_pool[expired_key][0]["proc"]
+    dead_proc = module._warm_pool[dead_key][0]["proc"]
+
+    module._warm_pool[expired_key][0]["idle_since"] = time.monotonic() - 10_000
+    dead_proc.kill()
+    dead_proc.wait(timeout=10)
+
+    # Parking on an unrelated key sweeps expired/dead buckets and terminates victims.
+    with client._session(30.0, affinity_key="conv-fresh"):
+        pass
+
+    assert expired_key not in module._warm_pool
+    assert dead_key not in module._warm_pool
+    assert len(module._warm_pool) == 1
+    expired_proc.wait(timeout=10)
+    assert expired_proc.poll() is not None
+
+
+def test_warm_park_enforces_global_cap_across_affinity_and_model_keys(
+    fake, tmp_path, monkeypatch
+) -> None:
+    module, script, counter = fake
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_PER_KEY", 2)
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_TOTAL", 3)
+    client = _client(module, tmp_path, script, counter)
+
+    base = time.monotonic()
+    with client._session(30.0, affinity_key="conv-1", model="fake-model-a"):
+        pass
+    first_key = next(k for k in module._warm_pool if k[3] == "conv-1")
+    first_proc = module._warm_pool[first_key][0]["proc"]
+    module._warm_pool[first_key][0]["idle_since"] = base - 15
+
+    with client._session(30.0, affinity_key="conv-2", model="fake-model-a"):
+        pass
+    second_key = next(k for k in module._warm_pool if k[3] == "conv-2")
+    module._warm_pool[second_key][0]["idle_since"] = base - 10
+
+    with client._session(30.0, affinity_key="conv-1", model="fake-model-b"):
+        pass
+    third_key = next(
+        k
+        for k in module._warm_pool
+        if k[3] == "conv-1" and k[4] == "fake-model-b"
+    )
+    module._warm_pool[third_key][0]["idle_since"] = base - 5
+
+    assert sum(len(entries) for entries in module._warm_pool.values()) == 3
+
+    # Parking a 4th distinct key evicts only the oldest entry (conv-1 / fake-model-a)
+    # and removes its emptied bucket.
+    with client._session(30.0, affinity_key="conv-3", model="fake-model-a"):
+        pass
+
+    assert first_key not in module._warm_pool
+    assert second_key in module._warm_pool
+    assert third_key in module._warm_pool
+    assert any(k[3] == "conv-3" for k in module._warm_pool)
+    assert sum(len(entries) for entries in module._warm_pool.values()) == 3
+    first_proc.wait(timeout=10)
+    assert first_proc.poll() is not None
+
+
+def test_warm_park_enforces_per_key_cap(fake, tmp_path, monkeypatch) -> None:
+    module, script, counter = fake
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_PER_KEY", 2)
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_TOTAL", 6)
+    client = _client(module, tmp_path, script, counter)
+
+    key = (
+        sys.executable,
+        (str(script), str(counter)),
+        str(tmp_path),
+        "conv-same",
+        "",
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(counter)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(3)
+    ]
+    for proc in procs:
+        client._warm_park({"proc": proc, "key": key})
+        time.sleep(0.01)
+
+    bucket = module._warm_pool[key]
+    assert len(bucket) == 2
+    assert [entry["proc"] for entry in bucket] == procs[1:]
+    procs[0].wait(timeout=10)
+    assert procs[0].poll() is not None
+
+
 _PIDFD_UNSUPPORTED_ERRNOS = frozenset(
     getattr(errno, name)
     for name in ("ENOSYS", "EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENODEV")
