@@ -298,8 +298,14 @@ for line in sys.stdin:
                     f"{status}: the current-source research objective remains unresolved; "
                     "no current sources were verified."
                 )
+            elif "reused-call-id-step-2" in text:
+                response = '<tool_call>{"id":"call-1","type":"function","function":{"name":"read_state","arguments":"{\\"path\\":\\"step2\\"}"}}</tool_call>'
+            elif "reused-call-id-step-3" in text:
+                response = "done after reused id"
             else:
                 response = "done after tool result"
+        elif "reused-call-id-step-1" in text:
+            response = '<tool_call>{"id":"call-1","type":"function","function":{"name":"read_state","arguments":"{\\"path\\":\\"step1\\"}"}}</tool_call>'
         elif "inspect" in text:
             response = '<tool_call>{"id":"call-1","type":"function","function":{"name":"read_state","arguments":"{\\"path\\":\\"x\\"}"}}</tool_call>'
         else:
@@ -2246,3 +2252,171 @@ for line in sys.stdin:
     assert consumption["total_tokens"] == 45_000
     assert consumption["is_billing_usage"] is False
     assert consumption["scope"] == "unverified_server_semantics"
+
+
+def _hermes_uniquify_like_core(tool_calls, history) -> None:
+    """Mirror Hermes Core agent/message_sanitization.uniquify_tool_call_ids.
+
+    Core treats every tool-call id already used by an assistant message in the
+    session as taken and renames a reused id to ``<id>_d<n>`` AFTER the
+    provider returned; that renamed message is what the next request carries.
+    """
+    seen = {
+        str(tc.get("id") or "").split("|", 1)[0]
+        for message in history
+        if message.get("role") == "assistant"
+        for tc in message.get("tool_calls") or ()
+    }
+    for call in tool_calls:
+        cid = str(call.id or "").split("|", 1)[0]
+        if cid not in seen:
+            seen.add(cid)
+            continue
+        new_id = next(
+            f"{cid}_d{n}" for n in range(2, len(seen) + 3) if f"{cid}_d{n}" not in seen
+        )
+        seen.add(new_id)
+        call.id = new_id
+
+
+def test_reused_model_tool_call_id_keeps_continuation_delta(
+    monkeypatch, tmp_path, caplog
+) -> None:
+    """Models that reuse call-1/call-2 on every turn keep continuation_delta.
+
+    Hermes Core renames a reused id after the provider returns, so a
+    fingerprint over the raw id mismatched and every follow-up took a full
+    replay (frontier_mismatch). Two turns that both emit ``call-1`` must stay
+    on continuation_delta and Core must never need to rename.
+    """
+    script, log_path = _write_fake_server(tmp_path)
+    client = _load_client(
+        monkeypatch,
+        command=sys.executable,
+        args=[str(script), str(log_path)],
+        cwd=str(tmp_path),
+    )
+    caplog.set_level(logging.INFO)
+    tools = [_tool_schema()]
+
+    def assistant_row(reply):
+        message = reply.choices[0].message
+        return {
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": call.type,
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                }
+                for call in message.tool_calls
+            ],
+        }
+
+    history: list[dict] = [{"role": "user", "content": "reused-call-id-step-1"}]
+    ids_before_core: list[str] = []
+    for step in (2, 3):
+        reply = client.chat.completions.create(
+            model="fake-model-a", messages=list(history), tools=tools
+        )
+        calls = reply.choices[0].message.tool_calls
+        assert calls, f"step {step - 1} must emit a tool call"
+        ids_before_core.append(calls[0].id)
+        _hermes_uniquify_like_core(calls, history)
+        assert calls[0].id == ids_before_core[-1], "Hermes Core had to rename a reused id"
+        row = assistant_row(reply)
+        history += [
+            row,
+            {
+                "role": "tool",
+                "tool_call_id": row["tool_calls"][0]["id"],
+                "name": "read_state",
+                "content": f"reused-call-id-step-{step}",
+            },
+        ]
+    final = client.chat.completions.create(
+        model="fake-model-a", messages=list(history), tools=tools
+    )
+    assert final.choices[0].message.content == "done after reused id"
+
+    assert ids_before_core[0] == "call-1"
+    assert ids_before_core[1].startswith("call-1_") and ids_before_core[1] != "call-1"
+    assert "frontier_mismatch" not in caplog.text
+    continuation = [
+        record.getMessage()
+        for record in caplog.records
+        if "reason=continuation_delta" in record.getMessage()
+    ]
+    assert len(continuation) == 2
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    prompts = [row for row in rows if row.get("method") == "session/prompt"]
+    assert len(prompts) == 3
+    for prompt_row in prompts[1:]:
+        text = "".join(
+            block.get("text", "")
+            for block in prompt_row["params"].get("prompt", [])
+            if block.get("type") == "text"
+        )
+        assert "<HISTORICAL_CONTEXT>" not in text
+
+
+def test_mint_unique_tool_call_ids_preserves_suffix_and_determinism(
+    monkeypatch, tmp_path
+) -> None:
+    """Minted ids preserve | metadata suffixes, update call_id, and are deterministic."""
+    script, log_path = _write_fake_server(tmp_path)
+    _load_client(
+        monkeypatch,
+        command=sys.executable,
+        args=[str(script), str(log_path)],
+        cwd=str(tmp_path),
+    )
+    client_mod = importlib.import_module("antigravity_acp_fake_e2e.client")
+
+    history = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-1|old-meta",
+                    "type": "function",
+                    "function": {"name": "read_state", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-2|tool-meta", "content": "ok"},
+    ]
+
+    def make_batch():
+        return [
+            types.SimpleNamespace(id="call-1|new-meta", call_id="call-1"),
+            types.SimpleNamespace(id="call-2", call_id="call-2"),
+            types.SimpleNamespace(id="call-3|first", call_id="call-3"),
+            types.SimpleNamespace(id="call-3|second", call_id="call-3"),
+        ]
+
+    batch_a = make_batch()
+    batch_b = make_batch()
+    client_mod._mint_unique_tool_call_ids(batch_a, history)
+    client_mod._mint_unique_tool_call_ids(batch_b, history)
+
+    assert batch_a[0].id == batch_b[0].id
+    assert batch_a[0].call_id == batch_b[0].call_id
+    assert batch_a[0].id.startswith("call-1_")
+    assert batch_a[0].id.endswith("|new-meta")
+    assert batch_a[0].call_id == batch_a[0].id.split("|", 1)[0]
+
+    assert batch_a[1].id == batch_b[1].id
+    assert batch_a[1].id.startswith("call-2_") and batch_a[1].id != "call-2"
+    assert batch_a[1].call_id == batch_a[1].id
+
+    assert batch_a[2].id == "call-3|first"
+    assert batch_a[2].call_id == "call-3"
+    assert batch_a[3].id == batch_b[3].id
+    assert batch_a[3].id.startswith("call-3_") and batch_a[3].id.endswith("|second")
+    assert batch_a[3].call_id == batch_a[3].id.split("|", 1)[0]

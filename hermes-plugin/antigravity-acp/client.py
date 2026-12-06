@@ -2987,6 +2987,84 @@ def _context_fingerprint(
     return _sha256_text(payload)
 
 
+def _mint_unique_tool_call_ids(
+    tool_calls: list[Any],
+    request_messages: Sequence[dict[str, Any]],
+) -> None:
+    """Give every emitted tool call an id no earlier call in the conversation has.
+
+    Antigravity models (Neon in particular) name their calls ``call_1``,
+    ``call_2`` ... on EVERY turn.  Hermes Core then renames the duplicate to
+    ``call_1_dNN`` (``Model reused tool call id``) after this client returned,
+    so the assistant message Hermes sends back no longer matches the stored
+    ``response_fingerprint`` and every follow-up takes a full replay
+    (``reason=frontier_mismatch``).  Minting the conversation-unique id here,
+    before the fingerprint is computed, means Hermes never renames and both
+    sides of the frontier hash the same id.  The model's id is kept as the
+    prefix; the suffix is a deterministic per-request nonce plus ordinal, so a
+    retried identical request mints identical ids.
+    """
+    if not tool_calls:
+        return
+    taken: set[str] = set()
+    for message in request_messages or ():
+        if not isinstance(message, dict):
+            continue
+        for tc in message.get("tool_calls") or ():
+            if isinstance(tc, dict):
+                raw = str(tc.get("call_id") or tc.get("id") or "").strip()
+                if raw:
+                    taken.add(raw.split("|", 1)[0])
+        tool_call_id = str(message.get("tool_call_id") or "").strip()
+        if tool_call_id:
+            taken.add(tool_call_id.split("|", 1)[0])
+    if (
+        not taken
+        and len(
+            {
+                str(getattr(c, "call_id", None) or getattr(c, "id", "") or "")
+                .strip()
+                .split("|", 1)[0]
+                for c in tool_calls
+            }
+        )
+        == len(tool_calls)
+    ):
+        return
+    seed = _sha256_text(
+        "\0".join(
+            _message_fingerprint(message)
+            for message in (request_messages or ())
+            if isinstance(message, dict)
+        )
+    )
+    seen = set(taken)
+    for ordinal, call in enumerate(tool_calls):
+        raw_id = str(getattr(call, "id", "") or "").strip()
+        raw_call_id = str(getattr(call, "call_id", "") or "").strip()
+        raw = raw_id or raw_call_id
+        cid = raw.split("|", 1)[0]
+        if not cid:
+            continue
+        if cid not in seen:
+            seen.add(cid)
+            continue
+        attempt = 0
+        while True:
+            nonce = _sha256_text(f"{seed}\0{ordinal}\0{attempt}\0{cid}")[:8]
+            new_id = f"{cid}_{nonce}"
+            if new_id not in seen:
+                break
+            attempt += 1
+        seen.add(new_id)
+        try:
+            call.id = f"{new_id}|{raw.split('|', 1)[1]}" if "|" in raw else new_id
+            if getattr(call, "call_id", None):
+                call.call_id = new_id
+        except Exception:  # pragma: no cover - immutable foreign call objects
+            continue
+
+
 def _response_fingerprint(content: str, tool_calls: list[Any]) -> str:
     message: dict[str, Any] = {"role": "assistant", "content": content or ""}
     if tool_calls:
@@ -4789,6 +4867,9 @@ class AntigravityACPClient:
                     "Retry the failed tool or report verification incomplete."
                 )
     
+            # Must run before the response fingerprint and before Hermes sees
+            # the calls: Hermes renames reused ids after we return.
+            _mint_unique_tool_call_ids(tool_calls, request_messages)
             tool_bridge_activity = _tool_bridge_activity(
                 active_tools, request_messages, tool_calls
             )
