@@ -487,3 +487,84 @@ def test_replay_budget_oversized_active_with_image_has_no_orphan_registration():
     clamp_text = "".join(b["text"] for b in clamp_blocks if b["type"] == "text")
     assert len(clamp_text.encode("utf-8")) <= 80
     assert image_blocks(clamp_blocks) == [] and len(clamp_sink.items) == 0
+
+
+def test_replay_budget_compacts_earlier_progress_ledger_before_dropping(caplog):
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # 120-round single-turn replay (~720 KB raw): step 1 is a skill_view, followed by 119 large tool rounds,
+    # with an image in an early tool output (compacted -> must not leave orphan image) and one in the last tool.
+    msgs = [
+        SYS,
+        {"role": "user", "content": "Run the daily audit without repeating skill_view."},
+        {"role": "assistant", "content": "Loading skill first.", "tool_calls": [
+            {"id": "c0", "type": "function", "function": {"name": "skill_view",
+                                                          "arguments": '{"name":"daily-audit"}'}}]},
+        {"role": "tool", "tool_call_id": "c0", "content": [
+            {"type": "text", "text": "SKILL-LOADED-OK " + ("S" * 6_000)},
+            img(PNG_A),
+        ]},
+    ]
+    for i in range(1, 120):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": f"/work/file_{i}.py"})
+            }}]})
+        if i == 119:
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": [
+                {"type": "text", "text": f"LATEST-DETAIL-{i}-" + ("R" * 1_500)},
+                img(PNG_B),
+            ]})
+        else:
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"OUT-{i}-" + ("D" * 6_000)})
+
+    sink = _Images()
+    with caplog.at_level("WARNING", logger="antigravity_acp_mcp.conversation"):
+        blocks = render_replay(msgs, imgs=sink, max_bytes=MAX_REPLAY_BYTES)
+    full_text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert len(full_text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    # Step 1 survived in the compact progress ledger (model sees it already ran skill_view).
+    assert 'skill_view({"name":"daily-audit"})' in full_text
+    assert "SKILL-LOADED-OK" in full_text
+    assert "earlier progress messages omitted" not in full_text
+    # Latest step stayed detailed and kept its image without orphan registrations from compacted early steps.
+    assert "LATEST-DETAIL-119-" in full_text
+    assert image_blocks(blocks) == [("image/png", PNG_B)]
+    assert len(sink.items) == 1 and "[image #1]" in full_text
+    assert "progress 240/240 (" in caplog.text and "compacted)" in caplog.text
+
+    # When even the compact ledger exceeds a tight budget, oldest entries drop with an explicit omission marker.
+    tight_sink = _Images()
+    tight_blocks = render_replay(msgs, imgs=tight_sink, max_bytes=4_000)
+    tight_text = "".join(b["text"] for b in tight_blocks if b["type"] == "text")
+    assert len(tight_text.encode("utf-8")) <= 4_000
+    assert "earlier progress messages omitted" in tight_text
+    assert "file_119.py" in tight_text
+    assert len(image_blocks(tight_blocks)) == len(tight_sink.items)
+
+
+@pytest.mark.parametrize("sys_bytes,active_bytes", [(40_000, 215_000), (200_000, 2_000)])
+def test_replay_budget_keeps_progress_ledger_when_system_and_active_fill_the_budget(sys_bytes, active_bytes):
+    from antigravity_acp_mcp.conversation import MAX_REPLAY_BYTES, _Images
+
+    # Oversized fixed sections (system + active request) must not evict the entire progress ledger on replay.
+    system = {"role": "system", "content": "SYS-HEAD " + ("s" * sys_bytes) + " SYS-TAIL"}
+    msgs = [system, {"role": "user", "content": "TASK-HEAD feeder pass. " + ("p" * active_bytes) + " TASK-TAIL"}]
+    for i in range(46):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"t{i}", "type": "function", "function": {
+                "name": "terminal", "arguments": json.dumps({"command": f"python3 step_{i}.py"})}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": f"STEP-{i}-DONE " + ("o" * 3_000)})
+
+    sink = _Images()
+    blocks = render_replay(msgs, imgs=sink, max_bytes=MAX_REPLAY_BYTES)
+    text = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert len(text.encode("utf-8")) <= MAX_REPLAY_BYTES
+    assert "<ACTIVE_REQUEST_PROGRESS>" in text
+    # The first and the latest completed steps are both visible, so the model continues instead of restarting.
+    assert "step_0.py" in text and "STEP-0-DONE" in text
+    assert "step_45.py" in text and "STEP-45-DONE" in text
+    assert "earlier progress messages omitted" not in text
+    # The oversized fixed sections are middle-trimmed, never amputated at either end.
+    assert "TASK-HEAD" in text and "TASK-TAIL" in text
+    assert "SYS-HEAD" in text and "SYS-TAIL" in text
