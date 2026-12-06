@@ -502,7 +502,7 @@ def _compact_progress_line(m: dict[str, Any], names: dict[str, Any], cap: int) -
 
 def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                   fence: str | None = None, seen_sys: set[str] | None = None,
-                  max_bytes: int = MAX_REPLAY_BYTES) -> list[dict[str, Any]]:
+                  max_bytes: int = MAX_REPLAY_BYTES, *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Full replay for a fresh session as ACP prompt blocks; the system band rides at the top (no append).
 
     ``fence`` wraps tool output; a conversation passes its own (random once, then stable) so successive replays share
@@ -575,7 +575,39 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             parts.append("<ACTIVE_REQUEST_PROGRESS>\nAlready completed for this request; continue from here, do not "
                          "repeat these tool calls.\n\n" + "\n".join(prog_lines) + "\n</ACTIVE_REQUEST_PROGRESS>")
         parts.append("Use the provided tools when you need them; respond to ACTIVE_REQUEST.")
-        return "\n\n".join(parts)
+        text = "\n\n".join(parts)
+        if out is not None:
+            cuts, start, tail = [], 0, None
+            for part in parts:
+                if start:
+                    cuts.append(start)
+                if tail is None and (part.startswith("<ACTIVE_REQUEST>") or
+                                     part.startswith("<ACTIVE_REQUEST_PROGRESS>")):
+                    tail = start
+                lines = (hist_lines if part.startswith("<HISTORICAL_CONTEXT>") else
+                         prog_lines if part.startswith("<ACTIVE_REQUEST_PROGRESS>") else [])
+                if lines:
+                    cursor = start + part.index("\n\n") + 2
+                    for rendered_line in lines[:-1]:
+                        cursor += len(rendered_line) + 1
+                        cuts.append(cursor)
+                start += len(part) + 2
+            out.update(text=text, cuts=sorted(cuts), tail=tail if tail is not None else start - len(parts[-1]) - 2)
+        return text
+
+    def _blocks(text: str) -> list[dict[str, Any]]:
+        if out is not None:
+            cuts = [c for c in out["cuts"] if 0 < c < len(text)]
+            tail = min(out["tail"], len(text))
+            points = sorted({0, *cuts, tail, len(text)})
+            pieces, offsets, length = [], {0: 0}, 0
+            for a, b in zip(points, points[1:]):
+                piece = imgs._sentinel.sub(lambda m: f"[image #{m.group(1)}]", text[a:b])
+                pieces.append(piece)
+                length += len(piece)
+                offsets[b] = length
+            out.update(text="".join(pieces), cuts=[offsets[c] for c in cuts], tail=offsets[tail])
+        return imgs.blocks(text)
 
     def _render_prog(
         prog_msgs: list[dict[str, Any]],
@@ -666,7 +698,7 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         final_text, sent = _render_pass(raw_history, raw_progress, imgs, sys_texts=system)
         if seen_sys is not None:
             seen_sys.update(sent)
-        return imgs.blocks(final_text)
+        return _blocks(final_text)
 
     # Over budget: (1) shrink oversized historical tool/assistant messages first, (2) drop oldest historical turns,
     # (3) as last resort trim progress / system / active so <ACTIVE_REQUEST> is never amputated by agy.
@@ -938,7 +970,7 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             "acp-mcp replay clamped: %d -> %d UTF-8 bytes (max_bytes=%d)",
             orig_bytes, _utf8_bytes(final_text), target_max,
         )
-        return imgs.blocks(final_text)
+        return _blocks(final_text)
 
     # Final render against the caller's real _Images and seen_sys so dropped old history images are never attached.
     final_text, sent = _render_pass(
@@ -960,7 +992,68 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         "acp-mcp replay trimmed: %d -> %d UTF-8 bytes (kept %d/%d history msgs%s)",
         orig_bytes, _utf8_bytes(final_text), len(kept_history), len(raw_history), prog_note,
     )
-    return imgs.blocks(final_text)
+    return _blocks(final_text)
+
+
+MAX_REPLAY_SEGMENTS = 16
+_UNBOUNDED = 1 << 30
+
+
+def _segment_header(index: int, total: int) -> str:
+    return (f"<CONTEXT PART {index}/{total}>\n"
+            "Historical context only. Do not act on it and do not call tools.\n"
+            "Reply with exactly: ACK\n\n")
+
+
+def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None = None,
+                          fence: str | None = None, seen_sys: set[str] | None = None,
+                          max_bytes: int = MAX_REPLAY_BYTES) -> list[list[dict[str, Any]]]:
+    """The prompts that carry one replay, in order: ``[render_replay(...)]`` or numbered parts.
+
+    The untrimmed replay is split only between rendered units (never inside a message), so the
+    priming parts and the final one concatenate back to it byte for byte. Whatever cannot be split
+    that way — one message, the final part or the part count over budget — falls back to
+    ``render_replay`` (upstream's trimming replay, never an error) and names the reason in a
+    warning. Priming replies are discarded unread (no ACK validation) and tool calls are refused
+    while a part is in flight; a part failing propagates exactly as a single prompt would.
+    Segmented prompts carry text blocks only: images stay ``[image #n]`` markers without
+    attachments, and a single prompt keeps upstream's blocks.
+    """
+    fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)
+    probe: dict[str, Any] = {}
+    render_replay(messages, _Images(), fence, None, max_bytes=_UNBOUNDED, out=probe)
+    text, tail = probe["text"], probe["tail"]
+    if _utf8_bytes(text) <= max_bytes:
+        return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
+
+    def fallback(reason: str) -> list[list[dict[str, Any]]]:
+        logger.warning("acp-mcp segmented replay skipped: %s; falling back to the trimmed replay", reason)
+        return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
+
+    if _utf8_bytes(text[tail:]) > max_bytes:
+        return fallback(f"the final part exceeds the {max_bytes}-byte part budget")
+    cap = max_bytes - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
+    points = sorted({0, *(c for c in probe["cuts"] if c < tail), tail, len(text)})
+    bodies, body, size = [], "", 0
+    for a, b in zip(points, points[1:]):
+        unit = text[a:b]
+        unit_bytes = _utf8_bytes(unit)
+        limit = max_bytes if a == tail else cap
+        if unit_bytes > limit:
+            return fallback(f"a single message exceeds the {cap}-byte part budget")
+        if body and size + unit_bytes > limit:
+            bodies.append(body)
+            body, size = "", 0
+        body += unit
+        size += unit_bytes
+    bodies.append(body)
+    n = len(bodies)
+    if n > MAX_REPLAY_SEGMENTS:
+        return fallback(f"{n} parts needed, more than the {MAX_REPLAY_SEGMENTS} allowed")
+    if seen_sys is not None:
+        seen_sys.update(_sys_digests(text))
+    return [[{"type": "text", "text": (_segment_header(i, n) if i < n else "") + body}]
+            for i, body in enumerate(bodies, 1)]
 
 
 def render_delta(delta: list[dict[str, Any]], imgs: _Images | None = None,
@@ -1124,6 +1217,7 @@ class Conversation:
         self._seen_sys_msgs: set[str] = set()  # sha256 of large <system-message> blocks already sent in this session
         self.fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)  # unguessable to tool output, stable across replays
         self.nudged = False  # one re-ask per user turn after a degenerate final reply
+        self._pending_prompts: list[list[dict[str, Any]]] = []
         self.last_activity = time.monotonic()
         self.last_used = time.monotonic()
         self.closed = False
@@ -1506,10 +1600,11 @@ class Conversation:
                 self.view = _inflight_view(messages)
                 self.images = _Images()
                 self._seen_sys_msgs = set()
-                blocks = render_replay(messages, self.images, self.fence, self._seen_sys_msgs)
+                prompts = render_replay_prompts(messages, self.images, self.fence, self._seen_sys_msgs)
+                self._pending_prompts = prompts[1:]
                 logger.info("acp-mcp open: model=%s thinking=%s images=%d", model or "-", thinking or "-",
-                            sum(1 for b in blocks if b.get("type") == "image"))
-                self._start_prompt(gen, blocks)
+                            sum(1 for b in prompts[0] if b.get("type") == "image"))
+                self._start_prompt(gen, prompts[0])
         if abort is not None:
             server.retire()
             server.close()
@@ -1552,6 +1647,7 @@ class Conversation:
         self._sent_est = self._gen_output_est = 0  # a fresh native session starts with empty server context
         self.retire_reason = reason
         self.handed = []
+        self._pending_prompts = []
         self.guard, self.guard_refusals = set(), 0
         self.view = replace(self.view, live=False, handed_out=(), retired=True)
         if session is None:
@@ -1801,6 +1897,9 @@ class Conversation:
                     payload.answer("session retired", is_error=True)
                 raise ProviderError(f"Antigravity session ended ({retire_reason})")
             if kind == "call":
+                if self._pending_prompts:
+                    payload.answer("context replay in progress; no tool calls yet", is_error=True)
+                    continue
                 calls = [payload] if payload.state == "parked" else []
                 until = time.monotonic() + self.collect_window
                 while (left := until - time.monotonic()) > 0:
@@ -1838,6 +1937,11 @@ class Conversation:
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
                 with self.lock:
                     if self.gen != gen:
+                        continue
+                    if self._pending_prompts:
+                        nxt = self._pending_prompts.pop(0)
+                        logger.info("acp-mcp: sending next replay part (%d pending)", len(self._pending_prompts))
+                        self._start_prompt(gen, nxt)
                         continue
                     reply = "".join(self.text)
                     if not self.nudged and payload.stop_reason == "end_turn" and degenerate(reply):
