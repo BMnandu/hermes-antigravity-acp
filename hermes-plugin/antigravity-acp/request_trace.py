@@ -51,6 +51,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .parked import plugin_config as _plugin_config
+
 TRACE_ENV = "HERMES_ANTIGRAVITY_ACP_TRACE"
 TRACE_FILE_ENV = "HERMES_ANTIGRAVITY_ACP_TRACE_FILE"
 TRACE_SILENCE_ENV = "HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS"
@@ -83,18 +85,16 @@ _MAX_DETAIL_STRING = 160
 
 
 def trace_enabled() -> bool:
-    return os.environ.get(TRACE_ENV, "").strip() == "1"
+    return _plugin_config.resolve_bool_flag("trace", TRACE_ENV, False)
 
 
 def silence_seconds() -> float:
-    raw = os.environ.get(TRACE_SILENCE_ENV, "").strip()
-    if not raw:
-        return DEFAULT_SILENCE_SECONDS
-    try:
-        value = float(raw)
-    except ValueError:
-        return DEFAULT_SILENCE_SECONDS
-    return value if value > 0 else DEFAULT_SILENCE_SECONDS
+    return _plugin_config.resolve_float(
+        "trace_silence_seconds",
+        TRACE_SILENCE_ENV,
+        DEFAULT_SILENCE_SECONDS,
+        exclusive_minimum=0.0,
+    )
 
 
 def default_trace_path() -> Path:

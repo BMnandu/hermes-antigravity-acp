@@ -1094,3 +1094,107 @@ def test_needed_compaction_still_fires_with_valid_anchor_c2():
     preflight = _preflight_request_tokens(_preflight_agent(anchor), big, "")
     assert preflight >= rough
     assert _core_compressor().should_compress(preflight)
+
+
+def test_real_upstream_manifest_config_schema_parses_cleanly():
+    """Core's real ``plugins_manifest`` parser accepts our 19-key ``config_schema``."""
+    plugins_manifest = pytest.importorskip("hermes_cli.plugins_manifest")
+    if not hasattr(plugins_manifest, "parse_manifest_file") or not hasattr(
+        plugins_manifest, "validate_config_schema"
+    ):
+        pytest.skip("config_schema manifest helpers not present in this Hermes release")
+    plugin_dir = Path(__file__).resolve().parents[1] / "hermes-plugin" / "antigravity-acp"
+    manifest = plugins_manifest.parse_manifest_file(
+        plugin_dir / "plugin.yaml", plugin_dir, "installed", "model-providers"
+    )
+    assert manifest is not None
+    if not hasattr(manifest, "config_schema"):
+        pytest.skip("PluginManifest.config_schema not present in this Hermes release")
+    assert len(manifest.config_schema) == 19
+    assert (
+        plugins_manifest.validate_config_schema(
+            manifest.key,
+            manifest.config_schema,
+            {
+                "thinking_level": "xhigh",
+                "max_idle_warm": 4,
+                "idle_ttl_seconds": 60.0,
+                "trace": True,
+            },
+        )
+        == []
+    )
+
+
+def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
+    """Core's ``plugins_settings`` writes ``config.yaml`` and our plugin reflects it live."""
+    import os
+
+    fields_mod = pytest.importorskip("hermes_cli.plugins_settings.fields")
+    for key in list(os.environ):
+        if key.startswith("HERMES_ANTIGRAVITY_ACP_"):
+            monkeypatch.delenv(key, raising=False)
+
+    plugin, _profile = _load_real_plugin(monkeypatch, tmp_path, "antigravity-acp-replay")
+    hermes_home = tmp_path / ".hermes"
+    plugin_dir = Path(plugin.__file__).parent
+    parked_client = importlib.import_module(f"{plugin.__name__}.parked.client")
+    parked_conv = importlib.import_module(f"{plugin.__name__}.parked.conversation")
+    plugin_config = importlib.import_module(f"{plugin.__name__}.parked.plugin_config")
+    client_mod = importlib.import_module(f"{plugin.__name__}.client")
+    trace_mod = importlib.import_module(f"{plugin.__name__}.request_trace")
+    plugin_config.reset_cache()
+
+    token = set_hermes_home_override(hermes_home)
+    try:
+        rendered = fields_mod.plugin_settings_fields("model-providers/antigravity-acp", plugin_dir)
+        by_key = {item["key"]: item for item in rendered}
+        assert len(by_key) == 19
+        assert by_key["thinking_level"]["type"] == "enum"
+        assert by_key["thinking_level"]["choices"] == ["auto", "low", "medium", "high", "xhigh"]
+        assert by_key["trace"]["type"] == "boolean"
+        assert by_key["max_idle_warm"]["type"] == "number"
+
+        saved = fields_mod.save_plugin_settings(
+            "model-providers/antigravity-acp",
+            plugin_dir,
+            {
+                "thinking_level": "xhigh",
+                "max_idle_warm": 2,
+                "idle_ttl_seconds": 45.5,
+                "warm_max_total": 4,
+                "trace": True,
+            },
+        )
+        assert set(saved) == {
+            "thinking_level",
+            "max_idle_warm",
+            "idle_ttl_seconds",
+            "warm_max_total",
+            "trace",
+        }
+        with pytest.raises(ValueError):
+            fields_mod.save_plugin_settings(
+                "model-providers/antigravity-acp", plugin_dir, {"thinking_level": "invalid"}
+            )
+
+        reloaded = {
+            item["key"]: item["value"]
+            for item in fields_mod.plugin_settings_fields(
+                "model-providers/antigravity-acp", plugin_dir
+            )
+        }
+        assert reloaded["thinking_level"] == "xhigh"
+        assert reloaded["max_idle_warm"] == 2
+        assert reloaded["idle_ttl_seconds"] == 45.5
+        assert reloaded["warm_max_total"] == 4
+        assert reloaded["trace"] is True
+
+        assert parked_client.thinking_level("low") == "xhigh"
+        assert client_mod._desired_thinking_level("low") == ("high", "config")
+        assert parked_conv.Registry(lambda k, c: None)._limits() == (45.5, 2)
+        assert client_mod._effective_warm_max_total() == 4
+        assert trace_mod.trace_enabled() is True
+    finally:
+        plugin_config.reset_cache()
+        reset_hermes_home_override(token)

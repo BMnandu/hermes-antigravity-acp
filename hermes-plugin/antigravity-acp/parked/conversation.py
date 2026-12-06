@@ -24,8 +24,6 @@ import importlib.util
 import inspect
 import json
 import logging
-import math
-import os
 import queue
 import re
 import secrets
@@ -39,6 +37,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, TypeGuard
 
+from . import plugin_config as _plugin_config
 from ._hermes_seam import get_runtime_session_env
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
@@ -75,20 +74,18 @@ MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a wa
 # agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
 # Recycling the warm child after a few session opens bounds RSS while normal continue/resume_held stays on 1 child.
 MAX_SESSIONS_PER_CONN = 3
+DEFAULT_MAX_FAILOVERS = 1
 STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
+MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
 
 
-def _env_number(name: str, default: float, *, minimum: float) -> float:
-    """Operator override read per call; garbage, non-finite or values below ``minimum`` fall back to the default."""
-    raw = os.environ.get(name, "").strip()
-    try:
-        value = float(raw) if raw else default
-    except ValueError:
-        return default
-    return value if math.isfinite(value) and value >= minimum else default
+def default_max_failovers() -> int:
+    """Resolve bounded in-turn failover limit (env > config.yaml > default), clamped 0..2."""
+    value = _plugin_config.resolve_int("max_failovers", MAX_FAILOVERS_ENV, DEFAULT_MAX_FAILOVERS)
+    return max(0, min(value, 2))
 GUARD_TEXT = "already executed; its result is in the conversation above"
 NUDGE_TEXT = ("Your last reply was only {reply!r}, which looks cut off. Reply again with your complete answer to the "
               "user's latest request.")
@@ -1056,7 +1053,7 @@ class Conversation:
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
                  collect_window: float = COLLECT_WINDOW_SECONDS,
-                 max_failovers: int = 1, failover_deadline: float | None = None,
+                 max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None):
         self.key = key
@@ -1071,11 +1068,7 @@ class Conversation:
             self._spawn_accepts_model = False
         self._conn_model = ""
         self.stateless = stateless
-        self.step_deadline = (
-            float(step_deadline)
-            if step_deadline is not None
-            else _env_number(STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS, minimum=1.0)
-        )
+        self._step_deadline_override = float(step_deadline) if step_deadline is not None else None
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
         self.collect_window = max(0.0, float(collect_window))
@@ -1084,7 +1077,7 @@ class Conversation:
         # replay (fresh spawn, prompt-cache miss, re-armed duplicate-tool guard).
         # ``failover_deadline`` bounds the TOTAL wall time of one run() across
         # all attempts; it defaults to one step budget per attempt.
-        self.max_failovers = max(0, min(int(max_failovers), 2))
+        self._max_failovers_override = None if max_failovers is None else max(0, min(int(max_failovers), 2))
         self.failover_deadline = failover_deadline
         # Only a directory this conversation created is deleted on close; a caller's cwd (or initial_conn's) is not.
         # close() deletes the cwd only if this conversation created it, or the caller hands ownership over
@@ -1152,9 +1145,10 @@ class Conversation:
         (e.g. every lane quarantined), exhausted budget or deadline — surfaces
         to Hermes unchanged.
         """
-        retries = self.max_failovers
+        max_failovers = self.max_failovers
+        retries = max_failovers
         deadline = time.monotonic() + (
-            self.step_deadline * (1 + self.max_failovers)
+            self.step_deadline * (1 + max_failovers)
             if self.failover_deadline is None else self.failover_deadline
         )
         while True:
@@ -1379,6 +1373,28 @@ class Conversation:
                 shutil.rmtree(self.cwd, ignore_errors=True)
 
     @property
+    def step_deadline(self) -> float:
+        if self._step_deadline_override is not None:
+            return self._step_deadline_override
+        return _plugin_config.resolve_float(
+            "step_deadline_seconds", STEP_DEADLINE_ENV, STEP_DEADLINE_SECONDS, minimum=1.0
+        )
+
+    @step_deadline.setter
+    def step_deadline(self, value: float | None) -> None:
+        self._step_deadline_override = float(value) if value is not None else None
+
+    @property
+    def max_failovers(self) -> int:
+        if self._max_failovers_override is not None:
+            return self._max_failovers_override
+        return default_max_failovers()
+
+    @max_failovers.setter
+    def max_failovers(self, value: int | None) -> None:
+        self._max_failovers_override = None if value is None else max(0, min(int(value), 2))
+
+    @property
     def live(self) -> bool:
         return self.view.live
 
@@ -1387,7 +1403,9 @@ class Conversation:
     def _max_sessions_per_conn(self) -> int:
         if self._max_sessions_per_conn_override is not None:
             return max(1, int(self._max_sessions_per_conn_override))
-        return max(1, int(_env_number(MAX_SESSIONS_PER_CONN_ENV, MAX_SESSIONS_PER_CONN, minimum=1.0)))
+        return _plugin_config.resolve_int(
+            "max_sessions_per_conn", MAX_SESSIONS_PER_CONN_ENV, MAX_SESSIONS_PER_CONN, minimum=1
+        )
 
     def _connection(self, model: str | None = None) -> AcpConnection:
         req_model = _mux_model_env_value(model) if self._spawn_accepts_model else ""
@@ -1746,6 +1764,7 @@ class Conversation:
         return usage
 
     def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
+        step_deadline = self.step_deadline
         while True:
             if token.is_set():
                 raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
@@ -1762,9 +1781,9 @@ class Conversation:
             try:
                 egen, kind, payload = self.events.get(timeout=0.2)
             except queue.Empty:
-                if time.monotonic() - self.last_activity > self.step_deadline:
+                if time.monotonic() - self.last_activity > step_deadline:
                     raise self._fail(gen, "step-timeout", StepTimeout(
-                        f"no Antigravity activity for {self.step_deadline:.0f}s")) from None
+                        f"no Antigravity activity for {step_deadline:.0f}s")) from None
                 continue
             if egen != gen:
                 if kind == "call":
@@ -1893,7 +1912,7 @@ class Registry:
     """
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
-                 max_idle_warm: int | None = None, max_failovers: int = 1):
+                 max_idle_warm: int | None = None, max_failovers: int | None = None):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
@@ -1902,10 +1921,10 @@ class Registry:
         self._conversations: dict[str, Conversation] = {}
 
     def _limits(self) -> tuple[float, int]:
-        ttl = self._idle_ttl if self._idle_ttl is not None else _env_number(
-            IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0)
-        cap = self._max_idle_warm if self._max_idle_warm is not None else int(_env_number(
-            MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0.0))
+        ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
+            "idle_ttl_seconds", IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0)
+        cap = self._max_idle_warm if self._max_idle_warm is not None else _plugin_config.resolve_int(
+            "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0)
         return ttl, max(0, cap)
 
     def get(self, key: str) -> Conversation:

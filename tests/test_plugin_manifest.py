@@ -24,22 +24,79 @@ DECLARED_FLOOR = (0, 21, 6)
 FLOOR_SPEC = ">=0.21.6"
 
 
-def _flat_manifest() -> dict[str, str]:
-    """Parse the manifest's flat ``key: value`` pairs without a YAML library.
-
-    The manifest is intentionally flat scalars/lists; nested structures would
-    be a manifest-contract change and the format guard below rejects them.
-    """
+def _parse_manifest() -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Parse top-level keys plus config_schema entries without a YAML library."""
     entries: dict[str, str] = {}
+    schema: dict[str, dict[str, str]] = {}
+    in_schema = False
+    current_setting: str | None = None
     for raw in MANIFEST.read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
-        if raw.startswith((" ", "\t", "-")):
+        if not raw.startswith((" ", "\t", "-")):
+            key, sep, value = raw.partition(":")
+            assert sep, f"manifest line is not a key/value pair: {raw!r}"
+            key_name = key.strip()
+            val = value.strip()
+            entries[key_name] = val
+            in_schema = key_name == "config_schema" and val == ""
+            current_setting = None
+            continue
+        if not in_schema:
             raise AssertionError(f"nested manifest line is out of contract: {raw!r}")
-        key, sep, value = raw.partition(":")
-        assert sep, f"manifest line is not a key/value pair: {raw!r}"
-        entries[key.strip()] = value.strip()
+        if raw.startswith("  ") and not raw.startswith(("   ", "  -")):
+            key, sep, value = raw.strip().partition(":")
+            assert sep and not value.strip(), f"invalid config_schema key line: {raw!r}"
+            current_setting = key.strip()
+            assert current_setting not in schema, f"duplicate config_schema key: {current_setting}"
+            schema[current_setting] = {}
+        elif raw.startswith("    ") and not raw.startswith(("     ", "    -")) and current_setting is not None:
+            key, sep, value = raw.strip().partition(":")
+            assert sep, f"invalid config_schema field line: {raw!r}"
+            schema[current_setting][key.strip()] = value.strip()
+        else:
+            raise AssertionError(f"unsupported nesting inside config_schema: {raw!r}")
+    return entries, schema
+
+
+def _flat_manifest() -> dict[str, str]:
+    entries, _ = _parse_manifest()
     return entries
+
+
+EXPECTED_CONFIG_SCHEMA_TYPES = {
+    "thinking_level": "str",
+    "max_idle_warm": "int",
+    "idle_ttl_seconds": "float",
+    "max_sessions_per_conn": "int",
+    "step_deadline_seconds": "float",
+    "initialize_timeout_seconds": "float",
+    "discovery_ttl_seconds": "float",
+    "max_failovers": "int",
+    "warm_max_total": "int",
+    "warm_max_per_key": "int",
+    "warm_ttl_seconds": "float",
+    "rate_limit_retries": "int",
+    "probe_timeout_seconds": "float",
+    "discovery_timeout_seconds": "float",
+    "state_ttl_seconds": "int",
+    "state_max_entries": "int",
+    "limit_ttl_seconds": "int",
+    "trace": "bool",
+    "trace_silence_seconds": "float",
+}
+
+
+def test_config_schema_declares_expected_operator_settings() -> None:
+    _, schema = _parse_manifest()
+    assert set(schema) == set(EXPECTED_CONFIG_SCHEMA_TYPES)
+    for key, expected_type in EXPECTED_CONFIG_SCHEMA_TYPES.items():
+        spec = schema[key]
+        assert spec.get("type") == expected_type, (key, spec)
+        assert "default" in spec and spec["default"] != "", (key, spec)
+        assert spec.get("label"), (key, spec)
+        assert spec.get("description"), (key, spec)
+    assert schema["thinking_level"].get("choices") == '["auto", "low", "medium", "high", "xhigh"]'
 
 
 def test_manifest_required_identity_fields() -> None:

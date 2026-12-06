@@ -21,3 +21,102 @@ provides_middleware: []
 requires_env: []
 # Stdlib-only plugin source (plus the public providers seam).
 python_dependencies: []
+# Optional operator settings exposed in Settings > Plugins and `hermes plugins config`.
+# Non-empty HERMES_ANTIGRAVITY_ACP_* environment variables keep precedence over these entries.
+config_schema:
+  thinking_level:
+    type: str
+    default: "auto"
+    choices: ["auto", "low", "medium", "high", "xhigh"]
+    label: "Thinking level"
+    description: "Reasoning level for Antigravity ACP (auto uses each request reasoning effort or server default; xhigh maps to high on Replay). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL or HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL."
+  max_idle_warm:
+    type: int
+    default: 4
+    label: "Parked idle warm child limit"
+    description: "Maximum idle Parked-MCP conversations retaining a warm server child process (0 disables idle retention). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM."
+  idle_ttl_seconds:
+    type: float
+    default: 1800.0
+    label: "Parked idle TTL (seconds)"
+    description: "Seconds an idle Parked-MCP warm child is kept before reaping (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS."
+  max_sessions_per_conn:
+    type: int
+    default: 3
+    label: "Parked sessions per child"
+    description: "Maximum ACP sessions opened on one Parked-MCP child process before recycling it (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN."
+  step_deadline_seconds:
+    type: float
+    default: 300.0
+    label: "Parked step deadline (seconds)"
+    description: "Seconds without ACP activity before a Parked-MCP model step times out (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS."
+  initialize_timeout_seconds:
+    type: float
+    default: 60.0
+    label: "Parked initialize timeout (seconds)"
+    description: "Seconds allowed for the Parked-MCP ACP child initialize handshake (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS."
+  discovery_ttl_seconds:
+    type: float
+    default: 600.0
+    label: "Parked model cache TTL (seconds)"
+    description: "Seconds live Parked-MCP model discovery results remain cached (0 to 86400). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS."
+  max_failovers:
+    type: int
+    default: 1
+    label: "Parked in-turn quota failovers"
+    description: "Bounded in-turn quota failovers per Parked-MCP turn (clamped 0 to 2). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS."
+  warm_max_total:
+    type: int
+    default: 6
+    label: "Replay warm pool total cap"
+    description: "Process-wide maximum idle Replay server children kept in the warm pool (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL."
+  warm_max_per_key:
+    type: int
+    default: 2
+    label: "Replay warm pool per-key cap"
+    description: "Maximum idle Replay server children cached per conversation affinity key (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY."
+  warm_ttl_seconds:
+    type: float
+    default: 30.0
+    label: "Replay warm pool TTL (seconds)"
+    description: "Seconds an idle Replay warm-pool child stays parked before reaping (minimum 0). Overridden by HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS."
+  rate_limit_retries:
+    type: int
+    default: 2
+    label: "Replay rate-limit retries"
+    description: "Bounded failover retries on Replay rate-limit failures (clamped 0 to 8). Overridden by HERMES_ANTIGRAVITY_ACP_RATE_LIMIT_RETRIES."
+  probe_timeout_seconds:
+    type: float
+    default: 60.0
+    label: "Login probe timeout (seconds)"
+    description: "Seconds allowed for the Replay profile login state probe (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_PROBE_TIMEOUT_SECONDS."
+  discovery_timeout_seconds:
+    type: float
+    default: 60.0
+    label: "Replay model discovery timeout (seconds)"
+    description: "Seconds allowed for Replay live model surface discovery (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_DISCOVERY_TIMEOUT_SECONDS."
+  state_ttl_seconds:
+    type: int
+    default: 86400
+    label: "Conversation state TTL (seconds)"
+    description: "Retention TTL in seconds for persisted Replay conversation state entries (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS."
+  state_max_entries:
+    type: int
+    default: 512
+    label: "Conversation state max entries"
+    description: "Maximum number of Replay conversation state entries kept on disk (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES."
+  limit_ttl_seconds:
+    type: int
+    default: 604800
+    label: "Native limit cache TTL (seconds)"
+    description: "Retention TTL in seconds for learned per-model native session token limits (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS."
+  trace:
+    type: bool
+    default: false
+    label: "Enable stage trace logging"
+    description: "Write privacy-safe ACP lifecycle stage trace events to acp-stage-trace.jsonl. Overridden by HERMES_ANTIGRAVITY_ACP_TRACE=1."
+  trace_silence_seconds:
+    type: float
+    default: 60.0
+    label: "Trace silence heartbeat (seconds)"
+    description: "Seconds of silence between stage-trace heartbeat events when tracing is enabled (must be positive). Overridden by HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS."

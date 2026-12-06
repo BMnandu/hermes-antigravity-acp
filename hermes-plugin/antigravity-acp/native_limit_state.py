@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterator
 
 from .hermes_compat import get_hermes_home
+from .parked import plugin_config as _plugin_config
 
 logger = logging.getLogger(__name__)
 
@@ -33,14 +34,6 @@ class NativeLimitState:
     value: int
     source: str
     updated_at: float
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
 
 
 def _profile_neutral_hermes_home(path: Path) -> Path:
@@ -113,8 +106,11 @@ class NativeLimitRegistry:
 
     @staticmethod
     def _ttl_seconds() -> int:
-        return _positive_int_env(
-            "HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS", _DEFAULT_TTL_SECONDS
+        return _plugin_config.resolve_int(
+            "limit_ttl_seconds",
+            "HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS",
+            _DEFAULT_TTL_SECONDS,
+            minimum=1,
         )
 
     def _purge(

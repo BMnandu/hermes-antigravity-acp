@@ -19,6 +19,7 @@ from typing import Any
 from providers import register_provider
 from providers.base import ProviderProfile
 
+from . import plugin_config as _plugin_config
 from .client import _configured_command, _default_official_command
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
@@ -27,14 +28,13 @@ _DISCOVERY_TTL_MAX_SECONDS = 86400.0
 
 def _discovery_ttl() -> float:
     """Operator TTL override, read per call; garbage/negative/NaN fall back to the default, never crash."""
-    raw = os.environ.get("HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS", "")
-    try:
-        ttl = float(raw) if raw else _DISCOVERY_TTL_DEFAULT_SECONDS
-    except ValueError:
-        return _DISCOVERY_TTL_DEFAULT_SECONDS
-    if not ttl >= 0.0:  # False for negatives AND NaN
-        return _DISCOVERY_TTL_DEFAULT_SECONDS
-    return min(ttl, _DISCOVERY_TTL_MAX_SECONDS)
+    return _plugin_config.resolve_float(
+        "discovery_ttl_seconds",
+        "HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS",
+        _DISCOVERY_TTL_DEFAULT_SECONDS,
+        minimum=0.0,
+        maximum_clamp=_DISCOVERY_TTL_MAX_SECONDS,
+    )
 
 
 logger = logging.getLogger(__name__)

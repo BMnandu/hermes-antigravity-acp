@@ -141,6 +141,7 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/matcher.py",
         "parked/parked_mcp.py",
         "parked/permission.py",
+        "parked/plugin_config.py",
         "parked/session.py",
         # Turn-usage validity contract shared by BOTH engines (issue #87 drift).
         "parked/usage_contract.py",

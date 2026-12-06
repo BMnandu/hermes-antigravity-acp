@@ -31,14 +31,31 @@ AUDIT_SCRIPT = ROOT / "scripts" / "audit_public_tree.py"
 
 def _flat_manifest(path: Path) -> dict[str, str]:
     entries: dict[str, str] = {}
+    in_schema = False
+    current_setting: str | None = None
     for raw in path.read_text(encoding="utf-8").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
-        if raw.startswith((" ", "\t", "-")):
+        if not raw.startswith((" ", "\t", "-")):
+            key, sep, value = raw.partition(":")
+            assert sep, f"manifest line is not a key/value pair: {raw!r}"
+            key_name = key.strip()
+            val = value.strip()
+            entries[key_name] = val
+            in_schema = key_name == "config_schema" and val == ""
+            current_setting = None
+            continue
+        if not in_schema:
             raise AssertionError(f"nested manifest line is out of contract: {raw!r}")
-        key, sep, value = raw.partition(":")
-        assert sep, f"manifest line is not a key/value pair: {raw!r}"
-        entries[key.strip()] = value.strip()
+        if raw.startswith("  ") and not raw.startswith(("   ", "  -")):
+            key, sep, value = raw.strip().partition(":")
+            assert sep and not value.strip(), f"invalid config_schema key line: {raw!r}"
+            current_setting = key.strip()
+        elif raw.startswith("    ") and not raw.startswith(("     ", "    -")) and current_setting is not None:
+            _key, sep, _value = raw.strip().partition(":")
+            assert sep, f"invalid config_schema field line: {raw!r}"
+        else:
+            raise AssertionError(f"nested manifest line is out of contract: {raw!r}")
     return entries
 
 
@@ -126,7 +143,7 @@ def test_parked_tree_passes_public_hygiene_scan() -> None:
         for path in sorted(PLUGIN_DIR.rglob("*"))
         if path.is_file() and "__pycache__" not in path.relative_to(PLUGIN_DIR).parts
     ]
-    assert len(files) == 13  # 10 engine modules + usage contract + usage store + package marker
+    assert len(files) == 14  # 10 engine modules + usage contract + usage store + plugin config + package marker
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert audit.scan_text(text) == [], f"secret rule triggered in {path.name}"

@@ -14,6 +14,8 @@ from typing import Any, cast
 from providers import register_provider
 from providers.base import ProviderProfile
 
+from .parked import plugin_config as _plugin_config
+
 logger = logging.getLogger(__name__)
 
 # Status probes and model discovery each need a live server surface.  The
@@ -38,17 +40,6 @@ _MODELS_TTL_SECONDS = 300.0
 _PROBE_TIMEOUT_SECONDS = 60.0
 _DISCOVERY_TIMEOUT_SECONDS = 60.0
 
-
-def _env_timeout(name: str, default: float) -> float:
-    """Positive float from ``name`` or ``default``; junk falls back silently."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 _DEFAULT_RATE_LIMIT_RETRIES = 2
 _MAX_RATE_LIMIT_RETRIES = 8
@@ -139,14 +130,11 @@ _STORED_PROCESS_COMMAND, _STORED_PROCESS_ARGS, _EXTRA_PROVIDERS = _stored_launch
 
 
 def _rate_limit_retries() -> int:
-    raw = os.environ.get(
+    value = _plugin_config.resolve_int(
+        "rate_limit_retries",
         "HERMES_ANTIGRAVITY_ACP_RATE_LIMIT_RETRIES",
-        str(_DEFAULT_RATE_LIMIT_RETRIES),
+        _DEFAULT_RATE_LIMIT_RETRIES,
     )
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        value = _DEFAULT_RATE_LIMIT_RETRIES
     return max(0, min(value, _MAX_RATE_LIMIT_RETRIES))
 
 
@@ -233,9 +221,11 @@ class AntigravityACPProfile(ProviderProfile):
         if cached is not None:
             return cached
         if timeout_seconds is None:
-            timeout_seconds = _env_timeout(
+            timeout_seconds = _plugin_config.resolve_float(
+                "probe_timeout_seconds",
                 "HERMES_ANTIGRAVITY_ACP_PROBE_TIMEOUT_SECONDS",
                 _PROBE_TIMEOUT_SECONDS,
+                exclusive_minimum=0.0,
             )
         client = self.create_client(
             command=self.process_command,
@@ -330,9 +320,11 @@ class AntigravityACPProfile(ProviderProfile):
             return None
         try:
             config_entries, legacy_entries = client.session_model_surface(
-                timeout_seconds=_env_timeout(
+                timeout_seconds=_plugin_config.resolve_float(
+                    "discovery_timeout_seconds",
                     "HERMES_ANTIGRAVITY_ACP_DISCOVERY_TIMEOUT_SECONDS",
                     _DISCOVERY_TIMEOUT_SECONDS,
+                    exclusive_minimum=0.0,
                 )
             )
         except Exception:

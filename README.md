@@ -162,6 +162,41 @@ Model discovery uses server-advertised IDs; no guessed catalog is shipped.
 Availability depends on the account, engine, and server. See
 [provider runtime](docs/provider-runtime.md) and [Parked-MCP contracts](docs/design-c-opt-in.md).
 
+### Plugin settings (`Settings > Plugins` and `hermes plugins config`)
+
+Operational defaults declared in [`plugin.yaml`](hermes-plugin/antigravity-acp/plugin.yaml)
+(`config_schema`) can be configured under `Settings > Plugins` in Hermes or via
+`hermes plugins config antigravity-acp-provider`, which write to
+`plugins.entries.<id>.settings` in `${HERMES_HOME}/config.yaml`.
+
+Resolution precedence (strict):
+1. Explicit function or constructor argument
+2. Non-empty `HERMES_ANTIGRAVITY_ACP_*` environment variable
+3. `${HERMES_HOME}/config.yaml` (`plugins.entries.<plugin_id>.settings.<key>`)
+4. Code default
+
+| Setting key | Type / Choices | Default | Environment override |
+|---|---|---|---|
+| `thinking_level` | `auto` / `low` / `medium` / `high` / `xhigh` | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
+| `max_idle_warm` | `int` (>=0) | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
+| `idle_ttl_seconds` | `float` (>=0) | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
+| `max_sessions_per_conn` | `int` (>=1) | `3` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN` |
+| `step_deadline_seconds` | `float` (>=1) | `300.0` | `HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS` |
+| `initialize_timeout_seconds` | `float` (>=1) | `60.0` | `HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS` |
+| `discovery_ttl_seconds` | `float` (0..86400) | `600.0` | `HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS` |
+| `max_failovers` | `int` (0..2) | `1` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS` |
+| `warm_max_total` | `int` (>=0) | `6` | `HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL` |
+| `warm_max_per_key` | `int` (>=0) | `2` | `HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY` |
+| `warm_ttl_seconds` | `float` (>=0) | `30.0` | `HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS` |
+| `rate_limit_retries` | `int` (0..8) | `2` | `HERMES_ANTIGRAVITY_ACP_RATE_LIMIT_RETRIES` |
+| `probe_timeout_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_PROBE_TIMEOUT_SECONDS` |
+| `discovery_timeout_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_DISCOVERY_TIMEOUT_SECONDS` |
+| `state_ttl_seconds` | `int` (>0) | `86400` | `HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS` |
+| `state_max_entries` | `int` (>0) | `512` | `HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES` |
+| `limit_ttl_seconds` | `int` (>0) | `604800` | `HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS` |
+| `trace` | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
+| `trace_silence_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS` |
+
 ## Data, permissions, and processes (summary)
 
 - **Runtime data to Google flows through the official server.** Hermes prompts,

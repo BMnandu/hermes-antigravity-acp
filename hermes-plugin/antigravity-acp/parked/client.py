@@ -11,12 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from . import plugin_config as _plugin_config
 from ._hermes_seam import _conversation_affinity, _DualModeCompletionCreate, completion_to_stream_chunks
 from .acp_connection import AcpConnection
 from .conversation import (
     Conversation,
     Registry,
-    _env_number,
+    default_max_failovers,
 )
 
 ACP_MARKER_BASE_URL = "acp://antigravity-mcp"
@@ -30,17 +31,22 @@ _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": 
 
 def max_failovers() -> int:
     """Bounded in-turn mux-lane failovers per turn (issue #116); default 1."""
-    raw = os.environ.get(MAX_FAILOVERS_ENV, "").strip()
-    try:
-        return int(raw) if raw else 1
-    except ValueError:
-        return 1
+    return default_max_failovers()
 
 
 def thinking_level(reasoning_effort: Any) -> str | None:
     """agy thinking level for Hermes' effort; None keeps the model id's own level."""
     override = os.environ.get(THINKING_ENV, "").strip().lower()
-    return _EFFORT_TO_THINKING.get(override or str(reasoning_effort or "").strip().lower())
+    if override:
+        return _EFFORT_TO_THINKING.get(override)
+    cfg = _plugin_config.get_setting("thinking_level")
+    if isinstance(cfg, str):
+        cfg_norm = cfg.strip().lower()
+        if cfg_norm and cfg_norm != "auto":
+            mapped = _EFFORT_TO_THINKING.get(cfg_norm)
+            if mapped is not None:
+                return mapped
+    return _EFFORT_TO_THINKING.get(str(reasoning_effort or "").strip().lower())
 
 
 def _default_official_command() -> str:
@@ -83,7 +89,14 @@ def _spawn_factory(command: str, args: list[str]):
         conn = AcpConnection(command, args, cwd, mux_env=mux_env or None)
         try:
             conn.start()
-            conn.initialize(timeout=_env_number(INITIALIZE_TIMEOUT_ENV, INITIALIZE_TIMEOUT_SECONDS, minimum=1.0))
+            conn.initialize(
+                timeout=_plugin_config.resolve_float(
+                    "initialize_timeout_seconds",
+                    INITIALIZE_TIMEOUT_ENV,
+                    INITIALIZE_TIMEOUT_SECONDS,
+                    minimum=1.0,
+                )
+            )
         except BaseException:
             conn.close()  # never leak a child whose handshake failed
             raise
@@ -100,7 +113,7 @@ def _registry(command: str, args: list[str]) -> Registry:
     with _registries_lock:
         reg = _registries.get(key)
         if reg is None:
-            reg = _registries[key] = Registry(_spawn_factory(command, args), max_failovers=max_failovers())
+            reg = _registries[key] = Registry(_spawn_factory(command, args))
         return reg
 
 

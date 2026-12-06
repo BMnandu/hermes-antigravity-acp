@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .parked import plugin_config as _plugin_config
 from .parked import usage_store as _usage_store
 from .parked.usage_store import (
     STATE_VERSION as _STATE_VERSION,
@@ -64,14 +64,6 @@ class ACPConversationState:
     # ACP resume responses may omit model metadata; preserve the model actually
     # active for this native session so later completions remain attributable.
     effective_model: str = ""
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except (TypeError, ValueError):
-        return default
-    return value if value > 0 else default
 
 
 def _decode_state(raw: object) -> ACPConversationState | None:
@@ -138,14 +130,20 @@ class ConversationStateRegistry:
 
     @staticmethod
     def _ttl_seconds() -> int:
-        return _positive_int_env(
-            "HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS", _DEFAULT_TTL_SECONDS
+        return _plugin_config.resolve_int(
+            "state_ttl_seconds",
+            "HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS",
+            _DEFAULT_TTL_SECONDS,
+            minimum=1,
         )
 
     @staticmethod
     def _max_entries() -> int:
-        return _positive_int_env(
-            "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES", _DEFAULT_MAX_ENTRIES
+        return _plugin_config.resolve_int(
+            "state_max_entries",
+            "HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES",
+            _DEFAULT_MAX_ENTRIES,
+            minimum=1,
         )
 
     def _purge(self, states: dict[str, ACPConversationState], now: float) -> bool:

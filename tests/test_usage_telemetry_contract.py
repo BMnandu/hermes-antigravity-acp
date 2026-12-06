@@ -555,7 +555,6 @@ def test_usage_totals_write_is_atomic_and_preserves_state_shape(monkeypatch, tmp
     import stat
     import time
 
-    state_module = sys.modules[client.__package__ + ".conversation_state"]
     registry = client.conversation_registry
     state = client.ACPConversationState(
         session_id="native-state-id",
@@ -572,13 +571,13 @@ def test_usage_totals_write_is_atomic_and_preserves_state_shape(monkeypatch, tmp
     before_states = before["states"]
 
     replace_calls = []
-    real_replace = state_module.os.replace
+    real_replace = os.replace
 
     def observe_replace(source, target):
         replace_calls.append((Path(source), Path(target)))
         real_replace(source, target)
 
-    monkeypatch.setattr(state_module.os, "replace", observe_replace)
+    monkeypatch.setattr(os, "replace", observe_replace)
     registry.add_usage_delta(
         "hermes-session-atomic",
         model="model-a",
