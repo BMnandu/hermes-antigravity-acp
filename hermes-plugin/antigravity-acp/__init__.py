@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sys
@@ -12,6 +13,8 @@ from typing import Any, cast
 
 from providers import register_provider
 from providers.base import ProviderProfile
+
+logger = logging.getLogger(__name__)
 
 # Status probes and model discovery each need a live server surface.  The
 # warm process pool in client.py usually serves these from a parked process,
@@ -172,11 +175,28 @@ class AntigravityACPProfile(ProviderProfile):
 
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityACPClient
+        from .parked._plugin_entry import _is_foreign_provider_command
 
         # Hermes may reconstruct runtime metadata with explicit-but-empty launch
-        # fields (command=None / args=[]).  Repair only falsy launch values while
-        # preserving non-empty user overrides; this provider owns the official
-        # Antigravity ACP subprocess contract.
+        # fields (command=None / args=[]) or carry over another external-process
+        # provider's acp_command across a fallback switch (e.g. claude -> agy).
+        own_commands = {c for c in (self.process_command, _default_official_command()) if c}
+        if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
+            logger.warning(
+                "antigravity-acp-replay: ignoring foreign provider acp_command=%r; using %r",
+                client_kwargs.get("acp_command"),
+                self.process_command,
+            )
+            client_kwargs.pop("acp_command", None)
+            client_kwargs.pop("acp_args", None)
+        if _is_foreign_provider_command(client_kwargs.get("command"), own_commands):
+            logger.warning(
+                "antigravity-acp-replay: ignoring foreign provider command=%r; using %r",
+                client_kwargs.get("command"),
+                self.process_command,
+            )
+            client_kwargs["command"] = self.process_command
+            client_kwargs["args"] = list(self.process_args)
         if not client_kwargs.get("command"):
             client_kwargs["command"] = self.process_command
         if not client_kwargs.get("args"):

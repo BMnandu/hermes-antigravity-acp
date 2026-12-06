@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, MutableMapping
 
@@ -265,6 +266,43 @@ def get_current_write_origin() -> str:
             "Hermes write-origin lookup failed; refusing to reuse an ACP session across lanes."
         ) from exc
     return origin or "foreground"
+
+
+def get_auxiliary_call_task() -> str:
+    """Return the active Hermes auxiliary call task, or ``""`` outside auxiliary calls.
+
+    Reads ``agent.auxiliary_client._RELAY_AUX_CALL_CONTEXT`` from ``sys.modules``
+    only — never importing ``agent.auxiliary_client`` — because only an already
+    loaded auxiliary client can have bound a relay call scope in this process.
+    Returning ``""`` outside auxiliary calls keeps main conversation identities
+    unchanged; an active auxiliary mapping returns its stable task name
+    (defaulting to ``"unknown"`` if omitted or blank) so auxiliary calls never
+    share or reset the main session's native ACP conversation.
+    """
+    aux_module = sys.modules.get("agent.auxiliary_client")
+    if aux_module is None:
+        return ""
+    ctx_var = getattr(aux_module, "_RELAY_AUX_CALL_CONTEXT", None)
+    getter = getattr(ctx_var, "get", None)
+    if not callable(getter):
+        return ""
+    try:
+        ctx = getter(None)
+    except TypeError:
+        try:
+            ctx = getter()
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    if not isinstance(ctx, Mapping):
+        return ""
+    try:
+        raw_task = ctx.get("task")
+    except Exception:
+        return "unknown"
+    task = str(raw_task or "").strip()
+    return task or "unknown"
 
 
 def resolve_agent_cwd() -> Path | None:

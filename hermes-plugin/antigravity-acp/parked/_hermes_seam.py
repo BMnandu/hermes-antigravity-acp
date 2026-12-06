@@ -2,7 +2,8 @@
 """Vendored, behaviour-unchanged Hermes seam pieces of the MIT-licensed hermes-antigravity-acp plugin.
 
 Source: rhgo1749/hermes-antigravity-acp, hermes-plugin/antigravity-acp/
-        hermes_compat.py (get_runtime_session_env, is_delegated_child_context, get_current_write_origin)
+        hermes_compat.py (get_runtime_session_env, is_delegated_child_context, get_current_write_origin,
+                          get_auxiliary_call_task)
         client.py (_fp_render_message_content, _runtime_conversation_identity, _conversation_affinity,
                    _AsyncCompatibleCompletion, _DualModeCompletionCreate)
         bridge.py (StreamChunks, completion_to_stream_chunks)
@@ -13,6 +14,10 @@ MIT License. Copyright (c) 2026 rhgo1749
 Permission notice: see the upstream LICENSE; it applies to this file unchanged.
 
 Extracted with an AST copy (bodies verbatim); only the imports below were added. Re-vendor, do not edit.
+
+Lockstep deviation log: auxiliary call isolation (``get_auxiliary_call_task`` and the
+``auxiliary:<task>`` suffix in ``_runtime_conversation_identity``) applied in lockstep with
+``hermes_compat.py`` and ``client.py``.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -116,6 +121,43 @@ def get_current_write_origin() -> str:
     return origin or "foreground"
 
 
+def get_auxiliary_call_task() -> str:
+    """Return the active Hermes auxiliary call task, or ``""`` outside auxiliary calls.
+
+    Reads ``agent.auxiliary_client._RELAY_AUX_CALL_CONTEXT`` from ``sys.modules``
+    only — never importing ``agent.auxiliary_client`` — because only an already
+    loaded auxiliary client can have bound a relay call scope in this process.
+    Returning ``""`` outside auxiliary calls keeps main conversation identities
+    unchanged; an active auxiliary mapping returns its stable task name
+    (defaulting to ``"unknown"`` if omitted or blank) so auxiliary calls never
+    share or reset the main session's native ACP conversation.
+    """
+    aux_module = sys.modules.get("agent.auxiliary_client")
+    if aux_module is None:
+        return ""
+    ctx_var = getattr(aux_module, "_RELAY_AUX_CALL_CONTEXT", None)
+    getter = getattr(ctx_var, "get", None)
+    if not callable(getter):
+        return ""
+    try:
+        ctx = getter(None)
+    except TypeError:
+        try:
+            ctx = getter()
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+    if not isinstance(ctx, Mapping):
+        return ""
+    try:
+        raw_task = ctx.get("task")
+    except Exception:
+        return "unknown"
+    task = str(raw_task or "").strip()
+    return task or "unknown"
+
+
 def _fp_render_message_content(content: Any) -> str:
     """Fingerprint-path renderer. VERBATIM copy of the pre-redaction
     ``_render_message_content``; the persisted ``request_fingerprints`` in the
@@ -185,6 +227,9 @@ def _runtime_conversation_identity() -> str | None:
     if not identity:
         return ""
     lane = get_current_write_origin()
+    aux_task = get_auxiliary_call_task()
+    if aux_task:
+        return f"{identity}\0{lane}\0auxiliary:{aux_task}"
     return f"{identity}\0{lane}"
 
 

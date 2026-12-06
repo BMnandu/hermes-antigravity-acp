@@ -490,3 +490,36 @@ def test_probe_and_discovery_budgets_survive_slow_spawns(monkeypatch, tmp_path) 
     assert profile.discover_models() is not None
     assert budgets["probe"] == 60.0
     assert budgets["discovery"] == 60.0
+
+
+def test_replay_profile_create_client_ignores_foreign_provider_command(monkeypatch, caplog) -> None:
+    foreign_profile = types.SimpleNamespace(
+        name="custom-other-cli",
+        auth_type="external_process",
+        process_command="/opt/other/bin/other-agent-cli",
+    )
+    module = _load_plugin(monkeypatch)
+    setattr(sys.modules["providers"], "list_providers", lambda: [foreign_profile])
+    profile = module.antigravity_acp_replay
+    monkeypatch.setattr(profile, "process_command", "/usr/local/bin/antigravity-acp-official")
+    monkeypatch.setattr(profile, "process_args", ("--replay-flag",))
+
+    with caplog.at_level("WARNING"):
+        c1 = profile.create_client(acp_command="claude", acp_args=["--print"])
+        assert c1._acp_command == "/usr/local/bin/antigravity-acp-official"
+        assert c1._acp_args == ["--replay-flag"]
+
+        c2 = profile.create_client(command="opencode", args=["serve"])
+        assert c2._acp_command == "/usr/local/bin/antigravity-acp-official"
+        assert c2._acp_args == ["--replay-flag"]
+
+        c3 = profile.create_client(acp_command="/opt/other/bin/other-agent-cli", acp_args=["run"])
+        assert c3._acp_command == "/usr/local/bin/antigravity-acp-official"
+        assert c3._acp_args == ["--replay-flag"]
+
+    assert "ignoring foreign provider acp_command" in caplog.text
+    assert "ignoring foreign provider command" in caplog.text
+
+    c4 = profile.create_client(acp_command="/tmp/custom-agy-mux", acp_args=["--mux"])
+    assert c4._acp_command == "/tmp/custom-agy-mux"
+    assert c4._acp_args == ["--mux"]

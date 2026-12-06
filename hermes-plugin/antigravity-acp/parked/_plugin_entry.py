@@ -11,6 +11,7 @@ construct profiles without touching the global registry.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from typing import Any
@@ -36,12 +37,69 @@ def _discovery_ttl() -> float:
     return min(ttl, _DISCOVERY_TTL_MAX_SECONDS)
 
 
+logger = logging.getLogger(__name__)
+_FOREIGN_PROVIDER_COMMANDS = frozenset({
+    "claude", "claude.cmd", "claude.exe",
+    "codex", "codex.cmd", "codex.exe",
+    "opencode", "opencode.cmd", "opencode.exe",
+})
+
+
+def _is_foreign_provider_command(command: Any, own_commands: set[str]) -> bool:
+    """True when ``command`` belongs to another external-process provider (e.g. stale fallback ``acp_command``)."""
+    if not isinstance(command, str):
+        return False
+    cmd = command.strip()
+    if not cmd:
+        return False
+    own_norm = {c.strip() for c in own_commands if isinstance(c, str) and c.strip()}
+    own_bases = {os.path.basename(c).lower() for c in own_norm}
+    base = os.path.basename(cmd).lower()
+    if cmd in own_norm or base in own_bases:
+        return False
+    if base in _FOREIGN_PROVIDER_COMMANDS:
+        return True
+    try:
+        from providers import list_providers
+
+        for profile in list_providers():
+            pname = str(getattr(profile, "name", "") or "").strip().lower()
+            if pname.startswith("antigravity") or pname.startswith("agy"):
+                continue
+            if getattr(profile, "auth_type", "") != "external_process":
+                continue
+            pc = str(getattr(profile, "process_command", "") or "").strip()
+            if pc and (cmd == pc or base == os.path.basename(pc).lower()):
+                return True
+    except Exception:  # noqa: BLE001 - best-effort check; fail open to avoid breaking custom wrappers
+        pass
+    return False
+
+
 class AntigravityAcpMcpProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityAcpMcpClient
 
+        own_cmd = _configured_command() or self.process_command
+        own_commands = {c for c in (_configured_command(), self.process_command, _default_official_command()) if c}
+        if _is_foreign_provider_command(client_kwargs.get("acp_command"), own_commands):
+            logger.warning(
+                "antigravity-acp: ignoring foreign provider acp_command=%r; using %r",
+                client_kwargs.get("acp_command"),
+                own_cmd,
+            )
+            client_kwargs.pop("acp_command", None)
+            client_kwargs.pop("acp_args", None)
+        if _is_foreign_provider_command(client_kwargs.get("command"), own_commands):
+            logger.warning(
+                "antigravity-acp: ignoring foreign provider command=%r; using %r",
+                client_kwargs.get("command"),
+                own_cmd,
+            )
+            client_kwargs["command"] = own_cmd
+            client_kwargs["args"] = list(self.process_args)
         if not client_kwargs.get("command"):
-            client_kwargs["command"] = _configured_command() or self.process_command
+            client_kwargs["command"] = own_cmd
         if not client_kwargs.get("args"):
             client_kwargs["args"] = list(self.process_args)
         if not client_kwargs.get("base_url"):

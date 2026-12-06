@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import subprocess
 import sys
@@ -709,3 +710,63 @@ def test_windows_hide_flag_uses_stdlib_not_hermes_private_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "hermes_cli._subprocess_compat", None)
 
     assert client_module._windows_hide_flags() == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_get_auxiliary_call_task_reads_loaded_contextvar_without_importing(monkeypatch):
+    _, compat = _compat(monkeypatch)
+    monkeypatch.delitem(sys.modules, "agent.auxiliary_client", raising=False)
+
+    assert compat.get_auxiliary_call_task() == ""
+    assert "agent.auxiliary_client" not in sys.modules
+
+    aux_var: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+        "auxiliary_relay_call", default=None
+    )
+    aux_mod = types.ModuleType("agent.auxiliary_client")
+    setattr(aux_mod, "_RELAY_AUX_CALL_CONTEXT", aux_var)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux_mod)
+
+    assert compat.get_auxiliary_call_task() == ""
+
+    tok = aux_var.set({"task": "  guardian  ", "request_id": "aux-1"})
+    try:
+        assert compat.get_auxiliary_call_task() == "guardian"
+    finally:
+        aux_var.reset(tok)
+    assert compat.get_auxiliary_call_task() == ""
+
+    for blank_ctx in ({}, {"task": ""}, {"task": "   "}, {"task": None}):
+        tok = aux_var.set(blank_ctx)
+        try:
+            assert compat.get_auxiliary_call_task() == "unknown"
+        finally:
+            aux_var.reset(tok)
+
+    # Zero-arg getter fallback when .get(default) raises TypeError.
+    zero_arg_mod = types.ModuleType("agent.auxiliary_client")
+
+    class _ZeroArgVar:
+        def get(self):
+            return {"task": "title"}
+
+    setattr(zero_arg_mod, "_RELAY_AUX_CALL_CONTEXT", _ZeroArgVar())
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", zero_arg_mod)
+    assert compat.get_auxiliary_call_task() == "title"
+
+    # Non-mapping values or broken contextvars fail safe to "" (non-auxiliary).
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux_mod)
+    tok = aux_var.set("not-a-mapping")  # type: ignore[arg-type]
+    try:
+        assert compat.get_auxiliary_call_task() == ""
+    finally:
+        aux_var.reset(tok)
+
+    broken_mod = types.ModuleType("agent.auxiliary_client")
+
+    class _ExplodingVar:
+        def get(self, *_args):
+            raise RuntimeError("boom")
+
+    setattr(broken_mod, "_RELAY_AUX_CALL_CONTEXT", _ExplodingVar())
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", broken_mod)
+    assert compat.get_auxiliary_call_task() == ""

@@ -127,6 +127,63 @@ def is_guest_shape(messages: list[dict[str, Any]], tools: list[Any] | None) -> b
     return bool(users) and _text(users[-1].get("content")).lstrip().startswith(BTW_FORK_MARKER)
 
 
+_EXPANDABLE_BATCH_TOOL = "tool_call"
+
+
+def _call_name(tc: dict[str, Any]) -> str:
+    fn = tc.get("function")
+    return str(fn.get("name") or "") if isinstance(fn, dict) else ""
+
+
+def _group_expanded_tool_calls(tool_calls: list[dict[str, Any]], held: set[str]) -> dict[str, list[str]] | None:
+    """Group Hermes-expanded ``tool_call`` siblings under their immediately preceding held ``tool_call`` parent.
+
+    Hermes's ``expand_local_tool_batches()`` splits a multi-entry ``tool_call(calls=[e0, e1, ...])`` into
+    ``[parent_id (calls=[e0]), synth_1 (calls=[e1]), ...]`` before persisting/executing, so the assistant message
+    carries extra synthetic ``tool_call`` ids right after the parent id. Returns ``None`` for any other shape so
+    unrelated edits still fall back to ``replay``.
+    """
+    groups: dict[str, list[str]] = {}
+    active_batch_parent: str | None = None
+    for tc in tool_calls:
+        cid = str(tc.get("id") or "")
+        if not cid:
+            return None
+        name = _call_name(tc)
+        if cid in held:
+            groups[cid] = [cid]
+            active_batch_parent = cid if name == _EXPANDABLE_BATCH_TOOL else None
+        elif name == _EXPANDABLE_BATCH_TOOL and active_batch_parent is not None:
+            groups[active_batch_parent].append(cid)
+        else:
+            return None
+    return groups if set(groups) == held else None
+
+
+def _combine_expanded_tool_results(contents: list[Any]) -> Any:
+    """Re-combine ordered tool outputs from a Hermes-expanded ``tool_call`` batch into one parked MCP answer."""
+    if len(contents) == 1:
+        return contents[0]
+    if any(images(c) for c in contents):
+        parts: list[dict[str, Any]] = []
+        for idx, c in enumerate(contents, start=1):
+            parts.append({"type": "text", "text": f"[call {idx} result]\n"})
+            if isinstance(c, list):
+                for part in c:
+                    parts.append(part if isinstance(part, dict) else {"type": "text", "text": str(part)})
+            else:
+                parts.append({"type": "text", "text": _text(c)})
+        return parts
+    parsed: list[Any] = []
+    for c in contents:
+        txt = _text(c)
+        try:
+            parsed.append(json.loads(txt) if txt.strip() else txt)
+        except ValueError:
+            parsed.append(txt)
+    return json.dumps({"results": parsed}, ensure_ascii=False)
+
+
 def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[Any] | None = None) -> Decision:
     msgs = [m for m in messages if isinstance(m, dict)]
     if view is None or view.consumed == 0:
@@ -137,12 +194,27 @@ def classify(messages: list[dict[str, Any]], view: TurnView | None, tools: list[
         held = set(view.handed_out)
         last_call = max((i for i, m in enumerate(msgs) if m.get("role") == "assistant" and m.get("tool_calls")),
                         default=-1)
-        if last_call >= 0 and set(_tool_call_ids(msgs[last_call])) == held:
+        if last_call >= 0:
+            tool_calls = [tc for tc in (msgs[last_call].get("tool_calls") or []) if isinstance(tc, dict)]
+            call_ids = [str(tc.get("id") or "") for tc in tool_calls]
             tail = msgs[last_call + 1:]
-            ids = [str(m.get("tool_call_id") or "") for m in tail]
-            if tail and all(m.get("role") == "tool" for m in tail) and len(ids) == len(set(ids)) and set(ids) == held:
+            tail_ids = [str(m.get("tool_call_id") or "") for m in tail]
+            if (set(call_ids) == held and tail and all(m.get("role") == "tool" for m in tail)
+                    and len(tail_ids) == len(set(tail_ids)) and set(tail_ids) == held):
                 return Decision("resume_held", tool_results={str(m["tool_call_id"]): m.get("content")
                                                              for m in tail})
+            if (len(call_ids) > len(held) and len(call_ids) == len(set(call_ids))
+                    and held.issubset(set(call_ids))
+                    and tail and all(m.get("role") == "tool" for m in tail)
+                    and len(tail_ids) == len(set(tail_ids)) and set(tail_ids) == set(call_ids)):
+                groups = _group_expanded_tool_calls(tool_calls, held)
+                if groups is not None:
+                    by_id = {str(m["tool_call_id"]): m.get("content") for m in tail}
+                    combined = {
+                        parent_id: _combine_expanded_tool_results([by_id[cid] for cid in cids])
+                        for parent_id, cids in groups.items()
+                    }
+                    return Decision("resume_held", tool_results=combined)
     if len(msgs) <= view.consumed or fingerprint(msgs[:view.consumed]) != view.prefix_fp:
         return Decision("replay")
     delta = msgs[view.consumed:]

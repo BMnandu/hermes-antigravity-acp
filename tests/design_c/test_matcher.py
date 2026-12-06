@@ -1,5 +1,7 @@
 """PlanC S3 matcher table on synthetic Hermes message tails (no user conversation data)."""
 
+import json
+
 from antigravity_acp_mcp.matcher import (
     BTW_FORK_MARKER,
     TurnView,
@@ -123,3 +125,97 @@ def test_explain_mismatch_reports_position_and_kind_without_content():
     why = explain_mismatch(edited, list(view.seen))
     assert why.startswith("index 1: user text differs") and "secret" not in why
     assert classify(edited, view).kind == "replay"
+
+
+def test_resume_held_accepts_hermes_expanded_tool_call_batch():
+    base = [SYS, U1]
+    view = view_after(base, handed_out=("call_p", "call_q"), live=True)
+    expanded_asst = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "call_p", "type": "function",
+             "function": {"name": "tool_call", "arguments": '{"calls":[{"name":"a","arguments":{}}]}'}},
+            {"id": "call_synth_1", "type": "function",
+             "function": {"name": "tool_call", "arguments": '{"calls":[{"name":"b","arguments":{}}]}'}},
+            {"id": "call_q", "type": "function",
+             "function": {"name": "fetch", "arguments": '{"k":1}'}},
+        ],
+    }
+    msgs = [
+        *base,
+        expanded_asst,
+        {"role": "tool", "tool_call_id": "call_q", "content": "Q-OUT"},
+        {"role": "tool", "tool_call_id": "call_synth_1", "content": '{"step": 2}'},
+        {"role": "tool", "tool_call_id": "call_p", "content": '{"step": 1}'},
+    ]
+    d = classify(msgs, view)
+    assert d.kind == "resume_held"
+    assert d.tool_results["call_q"] == "Q-OUT"
+    assert json.loads(d.tool_results["call_p"]) == {"results": [{"step": 1}, {"step": 2}]}
+
+    # Multimodal expanded batch keeps inline images intact.
+    img_part = {"type": "image", "mimeType": "image/png", "data": "QUJD"}
+    msgs_img = [
+        *base,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_p", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+                {"id": "call_synth_1", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_p", "content": [{"type": "text", "text": "one"}, img_part]},
+        {"role": "tool", "tool_call_id": "call_synth_1", "content": "two"},
+    ]
+    d_img = classify(msgs_img, view_after(base, handed_out=("call_p",), live=True))
+    assert d_img.kind == "resume_held"
+    assert isinstance(d_img.tool_results["call_p"], list)
+    assert any(p.get("data") == "QUJD" for p in d_img.tool_results["call_p"])
+
+    # Negative: non-tool_call extra call or extra tool_call after non-tool_call parent must still replay.
+    bad_non_batch = [
+        *base,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_p", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+                {"id": "call_extra", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_p", "content": "1"},
+        {"role": "tool", "tool_call_id": "call_extra", "content": "2"},
+    ]
+    assert classify(bad_non_batch, view_after(base, handed_out=("call_p",), live=True)).kind == "replay"
+
+    bad_parent = [
+        *base,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_q", "type": "function", "function": {"name": "fetch", "arguments": "{}"}},
+                {"id": "call_synth_1", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_q", "content": "1"},
+        {"role": "tool", "tool_call_id": "call_synth_1", "content": "2"},
+    ]
+    assert classify(bad_parent, view_after(base, handed_out=("call_q",), live=True)).kind == "replay"
+
+    bad_empty_id = [
+        *base,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_p", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+                {"id": "", "type": "function", "function": {"name": "tool_call", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_p", "content": "1"},
+        {"role": "tool", "tool_call_id": "", "content": "2"},
+    ]
+    assert classify(bad_empty_id, view_after(base, handed_out=("call_p",), live=True)).kind == "replay"

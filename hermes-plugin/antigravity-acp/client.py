@@ -49,6 +49,7 @@ from .conversation_state import (
 from .hermes_compat import (
     apply_subprocess_home_env,
     build_hermes_subprocess_env,
+    get_auxiliary_call_task,
     get_current_write_origin,
     get_file_read_safety,
     get_hermes_home,
@@ -1882,6 +1883,9 @@ def _runtime_conversation_identity() -> str | None:
     if not identity:
         return ""
     lane = get_current_write_origin()
+    aux_task = get_auxiliary_call_task()
+    if aux_task:
+        return f"{identity}\0{lane}\0auxiliary:{aux_task}"
     return f"{identity}\0{lane}"
 
 

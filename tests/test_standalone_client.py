@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import importlib
 import importlib.util
 import json
 import sys
@@ -439,6 +441,92 @@ def test_affinity_prefers_stable_gateway_key_and_separates_fork_lanes(monkeypatc
         "/tmp/a",
     )
     assert new_conversation != first
+
+
+def test_affinity_isolates_auxiliary_calls_by_task_in_replay_and_parked_seam(monkeypatch) -> None:
+    """Auxiliary calls inherit the main session env/lane and must never share main's affinity."""
+    _, _, client_module = _load(monkeypatch)
+    seam_module = importlib.import_module(f"{client_module.__package__}.parked._hermes_seam")
+    monkeypatch.setitem(sys.modules, "hermes_cli.plugin_session", None)
+
+    gateway = types.ModuleType("gateway")
+    gateway.__path__ = []
+    session_context = types.ModuleType("gateway.session_context")
+    values = {
+        "HERMES_SESSION_ID": "session-main-123",
+        "HERMES_SESSION_KEY": "agent:main:telegram:dm:1:2",
+    }
+    session_context.get_session_env = lambda name, default="": values.get(name, default)
+    tools_pkg = types.ModuleType("tools")
+    tools_pkg.__path__ = []
+    provenance = types.ModuleType("tools.skill_provenance")
+    provenance.get_current_write_origin = lambda: "assistant_tool"
+    agent_pkg = types.ModuleType("agent")
+    agent_pkg.__path__ = []
+    delegation = types.ModuleType("agent.delegation_context")
+    delegation.is_delegated_child_context = lambda: False
+    aux_var: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+        "auxiliary_relay_call", default=None
+    )
+    aux_mod = types.ModuleType("agent.auxiliary_client")
+    setattr(aux_mod, "_RELAY_AUX_CALL_CONTEXT", aux_var)
+
+    monkeypatch.setitem(sys.modules, "gateway", gateway)
+    monkeypatch.setitem(sys.modules, "gateway.session_context", session_context)
+    monkeypatch.setitem(sys.modules, "tools", tools_pkg)
+    monkeypatch.setitem(sys.modules, "tools.skill_provenance", provenance)
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.setitem(sys.modules, "agent.delegation_context", delegation)
+    monkeypatch.setitem(sys.modules, "agent.auxiliary_client", aux_mod)
+
+    msgs_main = [{"role": "system", "content": "main-sys"}, {"role": "user", "content": "work"}]
+    msgs_aux_a = [{"role": "system", "content": "guardian-sys"}, {"role": "user", "content": "check 1"}]
+    msgs_aux_b = [{"role": "system", "content": "guardian-sys"}, {"role": "user", "content": "check 2"}]
+
+    def both(messages):
+        rid_client = client_module._runtime_conversation_identity()
+        rid_seam = seam_module._runtime_conversation_identity()
+        assert rid_seam == rid_client
+        aff_client = client_module._conversation_affinity(messages, "/tmp/work")
+        aff_seam = seam_module._conversation_affinity(messages, "/tmp/work")
+        assert aff_seam == aff_client
+        return rid_client, aff_client
+
+    main_id, main_aff = both(msgs_main)
+    assert main_id == "agent:main:telegram:dm:1:2\0assistant_tool"
+
+    tok = aux_var.set({"task": "guardian", "request_id": "aux-req-1"})
+    try:
+        guard_id_1, guard_aff_1 = both(msgs_aux_a)
+        assert guard_id_1 == "agent:main:telegram:dm:1:2\0assistant_tool\0auxiliary:guardian"
+        assert guard_aff_1 != main_aff
+    finally:
+        aux_var.reset(tok)
+
+    # Stability: a different request_id and different prompt for the same auxiliary
+    # task keeps the same task-scoped affinity (never keyed by request_id/prompt).
+    tok = aux_var.set({"task": "guardian", "request_id": "aux-req-2"})
+    try:
+        guard_id_2, guard_aff_2 = both(msgs_aux_b)
+        assert guard_id_2 == guard_id_1
+        assert guard_aff_2 == guard_aff_1
+    finally:
+        aux_var.reset(tok)
+
+    # Distinct auxiliary tasks stay isolated from main and from each other.
+    tok = aux_var.set({"task": "compression", "request_id": "aux-req-3"})
+    try:
+        comp_id, comp_aff = both(msgs_aux_b)
+        assert comp_id == "agent:main:telegram:dm:1:2\0assistant_tool\0auxiliary:compression"
+        assert comp_aff not in {main_aff, guard_aff_1}
+    finally:
+        aux_var.reset(tok)
+
+    # Exiting the auxiliary scope restores the exact main conversation identity.
+    after_id, after_aff = both(msgs_main)
+    assert after_id == main_id
+    assert after_aff == main_aff
+
 
 def test_delegated_child_affinity_never_inherits_parent_session_key(monkeypatch) -> None:
     """Issue #2: delegate_task children inherit the parent's routing key by core
