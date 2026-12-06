@@ -2607,6 +2607,87 @@ def _iter_model_option_entries(entries: object) -> list[tuple[str, str]]:
     return out
 
 
+def _dedupe_model_pairs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    names: dict[str, str] = {}
+    for mid, name in pairs:
+        if mid not in names or (name and not names[mid]):
+            names[mid] = name
+    return list(names.items())
+
+
+def _clean_model_ids(raw: object) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    return list(
+        dict.fromkeys(
+            str(m).strip() for m in raw if isinstance(m, str) and str(m).strip()
+        )
+    )
+
+
+def _parse_fresh_stamp(raw: object) -> float | None:
+    if isinstance(raw, bool):
+        return None
+    try:
+        stamp = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(stamp) or stamp <= 0:
+        return None
+    return stamp
+
+
+def _extract_session_model_surfaces(
+    container: object,
+) -> tuple[list[tuple[str, str]] | None, list[tuple[str, str]] | None] | None:
+    """Extract ``(config_entries, legacy_entries)`` from an ACP model surface.
+
+    Each element is ``None`` when that surface is absent from ``container`` so
+    partial responses/notifications (such as ``session/set_config_option`` or
+    ``config_option_update``) never clobber the other surface's cached ids.
+    Returns ``None`` when neither surface yields any offered models.
+    """
+    if not isinstance(container, dict):
+        return None
+    config_present = False
+    config_pairs: list[tuple[str, str]] = []
+    config_options = container.get("configOptions")
+    if isinstance(config_options, list):
+        for opt in config_options:
+            if not isinstance(opt, dict):
+                continue
+            if opt.get("category") != "model" and opt.get("id") != "model":
+                continue
+            config_present = True
+            config_pairs.extend(_iter_model_option_entries(opt.get("options")))
+            config_pairs.extend(_iter_model_option_entries(opt.get("groups")))
+    legacy_present = False
+    legacy_pairs: list[tuple[str, str]] = []
+    models_obj = container.get("models")
+    if isinstance(models_obj, dict):
+        available = models_obj.get("availableModels")
+        if isinstance(available, list):
+            legacy_present = True
+            for entry in available:
+                if not isinstance(entry, dict) or entry.get("disabled") is True:
+                    continue
+                mid = entry.get("modelId")
+                if isinstance(mid, str) and mid.strip():
+                    raw_name = entry.get("name")
+                    legacy_pairs.append(
+                        (
+                            mid.strip(),
+                            raw_name.strip() if isinstance(raw_name, str) else "",
+                        )
+                    )
+    if not config_pairs and not legacy_pairs:
+        return None
+    return (
+        _dedupe_model_pairs(config_pairs) if config_present else None,
+        _dedupe_model_pairs(legacy_pairs) if legacy_present else None,
+    )
+
+
 def _extract_session_model_entries(container: object) -> list[tuple[str, str]] | None:
     """Extract ``(model_id, display_name)`` pairs from an ACP model surface.
 
@@ -2615,38 +2696,11 @@ def _extract_session_model_entries(container: object) -> list[tuple[str, str]] |
     the payload contains no model-capability surface so unrelated responses
     never overwrite a learned cache.
     """
-    if not isinstance(container, dict):
+    surfaces = _extract_session_model_surfaces(container)
+    if surfaces is None:
         return None
-    collected: list[tuple[str, str]] = []
-    config_options = container.get("configOptions")
-    if isinstance(config_options, list):
-        for opt in config_options:
-            if not isinstance(opt, dict):
-                continue
-            if opt.get("category") != "model" and opt.get("id") != "model":
-                continue
-            collected.extend(_iter_model_option_entries(opt.get("options")))
-            collected.extend(_iter_model_option_entries(opt.get("groups")))
-    models_obj = container.get("models")
-    if isinstance(models_obj, dict):
-        available = models_obj.get("availableModels")
-        if isinstance(available, list):
-            for entry in available:
-                if not isinstance(entry, dict) or entry.get("disabled") is True:
-                    continue
-                mid = entry.get("modelId")
-                if isinstance(mid, str) and mid.strip():
-                    raw_name = entry.get("name")
-                    collected.append(
-                        (mid.strip(), raw_name.strip() if isinstance(raw_name, str) else "")
-                    )
-    if not collected:
-        return None
-    names: dict[str, str] = {}
-    for mid, name in collected:
-        if mid not in names or (name and not names[mid]):
-            names[mid] = name
-    return list(names.items())
+    config_entries, legacy_entries = surfaces
+    return _dedupe_model_pairs([*(config_entries or []), *(legacy_entries or [])]) or None
 
 
 def _extract_session_models(container: object) -> list[str] | None:
@@ -2663,16 +2717,21 @@ def _record_account_models(
     models: list[str],
     *,
     names: dict[str, str] | None = None,
+    config_models: list[str] | None = None,
+    legacy_models: list[str] | None = None,
     now: float | None = None,
     state_path: str | None = None,
 ) -> None:
     """Persist observed model capabilities for one lane under the state lock."""
-    cleaned = list(
-        dict.fromkeys(
-            str(m).strip() for m in models if isinstance(m, str) and str(m).strip()
+    clean_config = _clean_model_ids(config_models) if config_models is not None else None
+    clean_legacy = _clean_model_ids(legacy_models) if legacy_models is not None else None
+    if clean_config is not None or clean_legacy is not None:
+        observed_ids = _clean_model_ids(
+            [*(clean_config or []), *(clean_legacy or []), *models]
         )
-    )
-    if not cleaned:
+    else:
+        observed_ids = _clean_model_ids(models)
+    if not observed_ids:
         return
     ts = time.time() if now is None else float(now)
     key = f"{label}\t{home}"
@@ -2683,19 +2742,126 @@ def _record_account_models(
         record = dict(current) if isinstance(current, dict) else {}
         record.setdefault("label", label)
         record.setdefault("home", home)
-        record["models"] = cleaned
+
+        if clean_config is not None or clean_legacy is not None:
+            raw_surfaces = record.get("model_surfaces")
+            surfaces = dict(raw_surfaces) if isinstance(raw_surfaces, dict) else {}
+            prev_config = _clean_model_ids(surfaces.get("config"))
+            prev_legacy = _clean_model_ids(surfaces.get("legacy"))
+            next_config = clean_config if clean_config is not None else prev_config
+            next_legacy = clean_legacy if clean_legacy is not None else prev_legacy
+            record["model_surfaces"] = {
+                "config": next_config,
+                "legacy": next_legacy,
+            }
+            record["models"] = _clean_model_ids([*next_config, *next_legacy])
+        else:
+            next_config = []
+            next_legacy = []
+            record.pop("model_surfaces", None)
+            record["models"] = observed_ids
+
         record["models_observed_at"] = ts
         record.pop("excluded_models", None)
+
+        seen_at: dict[str, float] = {}
+        raw_seen = record.get("model_names_seen_at")
+        if isinstance(raw_seen, dict):
+            for raw_mid, raw_stamp in raw_seen.items():
+                if not isinstance(raw_mid, str) or not raw_mid.strip():
+                    continue
+                stamp = _parse_fresh_stamp(raw_stamp)
+                if stamp is None or ts - stamp > MODEL_CAPABILITY_STALE_SECONDS:
+                    continue
+                seen_at[raw_mid.strip()] = stamp
+        for mid in observed_ids:
+            seen_at[mid] = ts
+        record["model_names_seen_at"] = seen_at
+
+        active_set = set(record["models"])
+        keep_keys = set(seen_at) | active_set
+
+        raw_names = record.get("model_names")
+        merged_names: dict[str, str] = {}
+        if isinstance(raw_names, dict):
+            for raw_mid, raw_name in raw_names.items():
+                if (
+                    isinstance(raw_mid, str)
+                    and raw_mid.strip() in keep_keys
+                    and isinstance(raw_name, str)
+                    and raw_name.strip()
+                ):
+                    merged_names[raw_mid.strip()] = raw_name.strip()
         if isinstance(names, dict):
-            merged = dict(record.get("model_names") or {})
-            for mid in cleaned:
+            for mid in observed_ids:
                 raw_name = names.get(mid)
                 if isinstance(raw_name, str) and raw_name.strip():
-                    merged[mid] = raw_name.strip()
-            if merged:
-                record["model_names"] = merged
+                    merged_names[mid] = raw_name.strip()
+        if merged_names:
+            record["model_names"] = merged_names
+        else:
+            record.pop("model_names", None)
+
+        raw_origins = record.get("model_origins")
+        origins: dict[str, list[str]] = {}
+        if isinstance(raw_origins, dict):
+            for raw_mid, raw_origin in raw_origins.items():
+                if not isinstance(raw_mid, str) or raw_mid.strip() not in keep_keys:
+                    continue
+                if isinstance(raw_origin, list):
+                    valid = [
+                        s
+                        for s in raw_origin
+                        if isinstance(s, str) and s in ("config", "legacy")
+                    ]
+                    if valid:
+                        origins[raw_mid.strip()] = list(dict.fromkeys(valid))
+        if clean_config is not None or clean_legacy is not None:
+            config_set = set(next_config)
+            legacy_set = set(next_legacy)
+            for mid in observed_ids:
+                surf: list[str] = []
+                if mid in config_set:
+                    surf.append("config")
+                if mid in legacy_set:
+                    surf.append("legacy")
+                if surf:
+                    origins[mid] = surf
+        if origins:
+            record["model_origins"] = origins
+        else:
+            record.pop("model_origins", None)
+
         accounts[key] = record
         _save_state_unlocked(state, state_path)
+
+
+def _record_extracted_surfaces(
+    home: str,
+    label: str,
+    surfaces: tuple[list[tuple[str, str]] | None, list[tuple[str, str]] | None],
+    *,
+    now: float | None = None,
+    state_path: str | None = None,
+) -> None:
+    config_entries, legacy_entries = surfaces
+    combined = _dedupe_model_pairs([*(config_entries or []), *(legacy_entries or [])])
+    if not combined:
+        return
+    _record_account_models(
+        home,
+        label,
+        [mid for mid, _ in combined],
+        names=dict(combined),
+        config_models=(
+            [mid for mid, _ in config_entries] if config_entries is not None else None
+        ),
+        legacy_models=(
+            [mid for mid, _ in legacy_entries] if legacy_entries is not None else None
+        ),
+        now=now,
+        state_path=state_path,
+    )
 
 
 def _extract_unsupported_model_id(detail: str) -> str:
@@ -2735,11 +2901,35 @@ def _evict_account_model(
                 for m in record["models"]
                 if isinstance(m, str) and str(m).strip() and str(m).strip() != target
             ]
+        raw_surfaces = record.get("model_surfaces")
+        if isinstance(raw_surfaces, dict):
+            surfaces = dict(raw_surfaces)
+            for surf_key in ("config", "legacy"):
+                raw_surf_models = surfaces.get(surf_key)
+                if isinstance(raw_surf_models, list):
+                    surfaces[surf_key] = [
+                        str(m).strip()
+                        for m in raw_surf_models
+                        if isinstance(m, str)
+                        and str(m).strip()
+                        and str(m).strip() != target
+                    ]
+            record["model_surfaces"] = surfaces
         raw_names = record.get("model_names")
         if isinstance(raw_names, dict) and target in raw_names:
             names = dict(raw_names)
             names.pop(target, None)
             record["model_names"] = names
+        raw_seen_at = record.get("model_names_seen_at")
+        if isinstance(raw_seen_at, dict) and target in raw_seen_at:
+            seen_at = dict(raw_seen_at)
+            seen_at.pop(target, None)
+            record["model_names_seen_at"] = seen_at
+        raw_origins = record.get("model_origins")
+        if isinstance(raw_origins, dict) and target in raw_origins:
+            origins = dict(raw_origins)
+            origins.pop(target, None)
+            record["model_origins"] = origins
         raw_excluded = record.get("excluded_models")
         excluded = (
             [
@@ -2760,38 +2950,29 @@ def _evict_account_model(
     return True
 
 
-def _fleet_model_union(
+def _fleet_model_union_entries(
     now: float, state_path: str | None = None
-) -> list[tuple[str, str]]:
-    """(id, name) pairs cached by any healthy, freshly-observed lane.
-
-    Powers the fleet-wide picker surface: a model any lane was seen
-    offering is offered to the client even when the bound lane's live
-    catalog flaps it off (vendor entitlements vary per request).  Lanes in
-    cooldown, records older than ``MODEL_CAPABILITY_STALE_SECONDS``, and
-    per-lane ``excluded_models`` never contribute.
-    """
+) -> list[tuple[str, str, frozenset[str] | None]]:
+    """(id, name, origins) tuples for models cached by healthy, fresh lanes."""
     with _state_lock(state_path):
         state = _load_state_unlocked(state_path)
-    union: dict[str, str] = {}
+    entries: dict[str, tuple[str, set[str] | None]] = {}
     for record in state["accounts"].values():
         if not isinstance(record, dict):
             continue
         cooldown = record.get("cooldown_until", 0)
-        if isinstance(cooldown, (int, float)) and cooldown > now:
-            continue
-        try:
-            observed = float(record.get("models_observed_at", 0))
-        except (TypeError, ValueError):
-            observed = 0.0
         if (
-            not math.isfinite(observed)
-            or observed <= 0
-            or now - observed > MODEL_CAPABILITY_STALE_SECONDS
+            isinstance(cooldown, (int, float))
+            and not isinstance(cooldown, bool)
+            and cooldown > now
         ):
             continue
+        observed = _parse_fresh_stamp(record.get("models_observed_at", 0))
+        if observed is None or now - observed > MODEL_CAPABILITY_STALE_SECONDS:
+            continue
         raw_models = record.get("models")
-        if not isinstance(raw_models, list):
+        raw_seen_at = record.get("model_names_seen_at")
+        if not isinstance(raw_models, list) and not isinstance(raw_seen_at, dict):
             continue
         raw_excluded = record.get("excluded_models")
         excluded = (
@@ -2801,17 +2982,89 @@ def _fleet_model_union(
         )
         raw_names = record.get("model_names")
         names = raw_names if isinstance(raw_names, dict) else {}
-        for mid in raw_models:
-            if not isinstance(mid, str) or not mid.strip():
-                continue
-            mid = mid.strip()
+        raw_origins = record.get("model_origins")
+        origins_map = raw_origins if isinstance(raw_origins, dict) else {}
+
+        candidate_ids: list[str] = []
+        seen_candidates: set[str] = set()
+        if isinstance(raw_models, list):
+            for mid in raw_models:
+                if isinstance(mid, str) and mid.strip():
+                    clean_mid = mid.strip()
+                    if clean_mid not in seen_candidates:
+                        seen_candidates.add(clean_mid)
+                        candidate_ids.append(clean_mid)
+        if isinstance(raw_seen_at, dict):
+            for raw_mid, raw_stamp in raw_seen_at.items():
+                if not isinstance(raw_mid, str) or not raw_mid.strip():
+                    continue
+                clean_mid = raw_mid.strip()
+                if clean_mid in seen_candidates:
+                    continue
+                stamp = _parse_fresh_stamp(raw_stamp)
+                if stamp is None or now - stamp > MODEL_CAPABILITY_STALE_SECONDS:
+                    continue
+                seen_candidates.add(clean_mid)
+                candidate_ids.append(clean_mid)
+
+        for mid in candidate_ids:
             if mid in excluded:
                 continue
             raw_name = names.get(mid)
             name = raw_name.strip() if isinstance(raw_name, str) else ""
-            if mid not in union or (name and not union[mid]):
-                union[mid] = name
-    return list(union.items())
+            raw_origin = origins_map.get(mid)
+            lane_origins: set[str] | None = None
+            if isinstance(raw_origin, list):
+                parsed = {
+                    str(s).strip()
+                    for s in raw_origin
+                    if isinstance(s, str) and str(s).strip() in ("config", "legacy")
+                }
+                if parsed:
+                    lane_origins = parsed
+
+            if mid not in entries:
+                entries[mid] = (
+                    name,
+                    set(lane_origins) if lane_origins is not None else None,
+                )
+            else:
+                prev_name, prev_origins = entries[mid]
+                next_name = prev_name or name
+                if prev_origins is not None and lane_origins is not None:
+                    next_origins: set[str] | None = prev_origins | lane_origins
+                elif prev_origins is not None:
+                    next_origins = prev_origins
+                elif lane_origins is not None:
+                    next_origins = set(lane_origins)
+                else:
+                    next_origins = None
+                entries[mid] = (next_name, next_origins)
+
+    return [
+        (mid, name, frozenset(origins) if origins is not None else None)
+        for mid, (name, origins) in entries.items()
+    ]
+
+
+def _fleet_model_union(
+    now: float, state_path: str | None = None
+) -> list[tuple[str, str]]:
+    """(id, name) pairs cached by any healthy, freshly-observed lane.
+
+    Enumerates ``models`` plus ``model_names_seen_at`` sidecar keys whose
+    per-id timestamp is within ``MODEL_CAPABILITY_STALE_SECONDS``, looking up
+    display names in ``model_names`` (falling back to ``""`` for unnamed ids).
+    Missing sidecar entries fail closed (treated as not fresh).  Lanes in
+    cooldown, records with ``models_observed_at`` older than
+    ``MODEL_CAPABILITY_STALE_SECONDS``, and per-lane ``excluded_models`` never
+    contribute.  Used exclusively to widen ``session/new`` picker surfaces;
+    never consumed by lane selection or ``ACP_MUX_MODEL`` pre-filtering.
+    """
+    return [
+        (mid, name)
+        for mid, name, _ in _fleet_model_union_entries(now, state_path=state_path)
+    ]
 
 
 def _rewrite_session_new_models(
@@ -2821,12 +3074,14 @@ def _rewrite_session_new_models(
 
     Returns the re-serialized line when entries were added, else ``None``.
     Server-authored entries (ids, names, current selection) are preserved
-    untouched; only missing union members are appended.
+    untouched; only missing union members matching each surface's recorded
+    origin (``configOptions`` vs ``models.availableModels``) are appended so
+    legacy composite tier ids stay routed to ``session/set_model``.
     """
     result = payload.get("result")
     if not isinstance(result, dict) or _extract_session_models(result) is None:
         return None
-    union = _fleet_model_union(now, state_path=state_path)
+    union = _fleet_model_union_entries(now, state_path=state_path)
     if not union:
         return None
     changed = False
@@ -2845,7 +3100,9 @@ def _rewrite_session_new_models(
             } | {
                 v for v, _ in _iter_model_option_entries(opt.get("groups"))
             }
-            for mid, name in union:
+            for mid, name, origins in union:
+                if origins is not None and "config" not in origins:
+                    continue
                 if mid in present:
                     continue
                 entry: dict[str, str] = {"value": mid}
@@ -2862,7 +3119,9 @@ def _rewrite_session_new_models(
             for entry in available:
                 if isinstance(entry, dict) and isinstance(entry.get("modelId"), str):
                     present.add(entry["modelId"].strip())
-            for mid, name in union:
+            for mid, name, origins in union:
+                if origins is not None and "legacy" not in origins:
+                    continue
                 if mid in present:
                     continue
                 entry = {"modelId": mid}
@@ -3489,11 +3748,9 @@ class _ModelCapabilityRelay:
                 self._new_session_ids.discard(request_id)
         out_line = line
         if "method" not in payload and "error" not in payload:
-            entries = _extract_session_model_entries(payload.get("result"))
-            if entries:
-                _record_account_models(
-                    home, label, [mid for mid, _ in entries], names=dict(entries)
-                )
+            surfaces = _extract_session_model_surfaces(payload.get("result"))
+            if surfaces is not None:
+                _record_extracted_surfaces(home, label, surfaces)
             if is_new_session:
                 rewritten = _rewrite_session_new_models(payload, time.time())
                 if rewritten is not None:
@@ -3502,11 +3759,9 @@ class _ModelCapabilityRelay:
             params = payload.get("params")
             update = params.get("update") if isinstance(params, dict) else None
             if isinstance(update, dict):
-                entries = _extract_session_model_entries(update)
-                if entries:
-                    _record_account_models(
-                        home, label, [mid for mid, _ in entries], names=dict(entries)
-                    )
+                surfaces = _extract_session_model_surfaces(update)
+                if surfaces is not None:
+                    _record_extracted_surfaces(home, label, surfaces)
         if _classify_json_error(line) is None:
             unsupported = _classify_model_unsupported_error(line)
             if unsupported is not None:
@@ -3550,17 +3805,20 @@ _REGISTRY_INVALID_MESSAGE = (
 )
 
 
-def _probe_lane_models(
+def _probe_lane_model_surfaces(
     launcher: str,
     home: str,
     label: str,
     *,
     state_path: str,
     base_env: Mapping[str, str],
-) -> tuple[list[str] | None, dict[str, str], str]:
-    """Query one lane's official ACP server for its available models.
+) -> tuple[
+    tuple[list[tuple[str, str]] | None, list[tuple[str, str]] | None] | None, str
+]:
+    """Query one lane's official ACP server for its available model surfaces.
 
-    Returns ``(model_ids, display_names_by_id, failure_reason)``.
+    Returns ``(surfaces, failure_reason)`` where ``surfaces`` matches
+    ``_extract_session_model_surfaces``.
     """
     raw_timeout = (base_env.get("ACP_MUX_PROBE_TIMEOUT") or "").strip()
     try:
@@ -3581,7 +3839,7 @@ def _probe_lane_models(
         try:
             probe_lease = _LaneLease(home, label, state_path=state_path)
         except OSError:
-            return None, {}, "lease-unavailable"
+            return None, "lease-unavailable"
 
     proc: subprocess.Popen[str] | None = None
     threads: list[threading.Thread] = []
@@ -3601,7 +3859,7 @@ def _probe_lane_models(
             try:
                 proc = subprocess.Popen([launcher, "--uid="], **popen_kwargs)
             except OSError:
-                return None, {}, "spawn-failed"
+                return None, "spawn-failed"
 
             inbox: queue.Queue[str | None] = queue.Queue()
 
@@ -3689,12 +3947,12 @@ def _probe_lane_models(
                     },
                 },
             }):
-                return None, {}, "initialize-write-failed"
+                return None, "initialize-write-failed"
             init_resp = _wait_response(1)
             if init_resp is None:
-                return None, {}, "initialize-timeout"
+                return None, "initialize-timeout"
             if "error" in init_resp:
-                return None, {}, "initialize-error"
+                return None, "initialize-error"
 
             if not _send({
                 "jsonrpc": "2.0",
@@ -3702,16 +3960,16 @@ def _probe_lane_models(
                 "method": "session/new",
                 "params": {"cwd": probe_cwd, "mcpServers": []},
             }):
-                return None, {}, "session-new-write-failed"
+                return None, "session-new-write-failed"
             sess_resp = _wait_response(2)
             if sess_resp is None:
-                return None, {}, "session-new-timeout"
+                return None, "session-new-timeout"
             if "error" in sess_resp:
-                return None, {}, "session-new-error"
-            entries = _extract_session_model_entries(sess_resp.get("result"))
-            if not entries:
-                return None, {}, "no-models-offered"
-            return [mid for mid, _ in entries], dict(entries), ""
+                return None, "session-new-error"
+            surfaces = _extract_session_model_surfaces(sess_resp.get("result"))
+            if not surfaces:
+                return None, "no-models-offered"
+            return surfaces, ""
     finally:
         if proc is not None:
             if proc.stdin is not None and not proc.stdin.closed:
@@ -3737,6 +3995,34 @@ def _probe_lane_models(
             except OSError:
                 pass
             probe_lease.close()
+
+
+def _probe_lane_models(
+    launcher: str,
+    home: str,
+    label: str,
+    *,
+    state_path: str,
+    base_env: Mapping[str, str],
+) -> tuple[list[str] | None, dict[str, str], str]:
+    """Query one lane's official ACP server for its available models.
+
+    Returns ``(model_ids, display_names_by_id, failure_reason)``.
+    """
+    surfaces, err_reason = _probe_lane_model_surfaces(
+        launcher,
+        home,
+        label,
+        state_path=state_path,
+        base_env=base_env,
+    )
+    if surfaces is None:
+        return None, {}, err_reason
+    config_entries, legacy_entries = surfaces
+    entries = _dedupe_model_pairs([*(config_entries or []), *(legacy_entries or [])])
+    if not entries:
+        return None, {}, "no-models-offered"
+    return [mid for mid, _ in entries], dict(entries), ""
 
 
 def run_doctor(
@@ -3863,23 +4149,26 @@ def run_doctor(
                         f"account[{index}] lane={fp} models-refresh-blocked ({violation})"
                     )
                     continue
-                models, model_names, err_reason = _probe_lane_models(
+                surfaces, err_reason = _probe_lane_model_surfaces(
                     launcher,
                     home,
                     label,
                     state_path=layout["state_path"],
                     base_env=values,
                 )
-                if models:
-                    _record_account_models(
+                if surfaces is not None:
+                    config_entries, legacy_entries = surfaces
+                    combined = _dedupe_model_pairs(
+                        [*(config_entries or []), *(legacy_entries or [])]
+                    )
+                    _record_extracted_surfaces(
                         home,
                         label,
-                        models,
-                        names=model_names,
+                        surfaces,
                         state_path=layout["state_path"],
                     )
                     lines.append(
-                        f"account[{index}] lane={fp} models-refreshed={len(models)}"
+                        f"account[{index}] lane={fp} models-refreshed={len(combined)}"
                     )
                 else:
                     warnings.append(

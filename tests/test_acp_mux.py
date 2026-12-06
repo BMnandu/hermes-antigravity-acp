@@ -2086,3 +2086,736 @@ def test_rewrite_session_new_models_deduplicates_config_options_groups(env):
     assert option["groups"][0]["options"] == [
         {"value": "fake-model-grouped", "name": "Grouped One"}
     ]
+
+
+def test_fleet_union_survives_entitlement_flap_via_seen_at(env):
+    # Regression invariant 1: flap durability via per-id freshness sidecar.
+    t0 = 1_000_000.0
+    home_a = str(env / "lane-a")
+    surfaces_full = acp_mux._extract_session_model_surfaces(
+        {
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-a",
+                    "options": [{"value": "fake-model-a", "name": "Fake Model A"}],
+                }
+            ],
+            "models": {
+                "currentModelId": "fake-model-a-high",
+                "availableModels": [
+                    {"modelId": "fake-model-a-high", "name": "Fake Model A (High)"},
+                    {"modelId": "fake-model-a-low", "name": "Fake Model A (Low)"},
+                ],
+            },
+        }
+    )
+    assert surfaces_full is not None
+    acp_mux._record_extracted_surfaces(home_a, "lane-a", surfaces_full, now=t0)
+
+    # Entitlement flap shrinks lane-a down to base-only inside the freshness window.
+    t1 = t0 + 120.0
+    surfaces_flapped = acp_mux._extract_session_model_surfaces(
+        {
+            "sessionId": "s-2",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-a",
+                    "options": [{"value": "fake-model-a", "name": "Fake Model A"}],
+                }
+            ],
+            "models": {"currentModelId": "", "availableModels": []},
+        }
+    )
+    assert surfaces_flapped is not None
+    acp_mux._record_extracted_surfaces(home_a, "lane-a", surfaces_flapped, now=t1)
+
+    state = json.loads(Path(acp_mux.STATE_PATH).read_text(encoding="utf-8"))
+    rec = state["accounts"][_health_key("lane-a", home_a)]
+    assert rec["models"] == ["fake-model-a"]
+    assert rec["model_names_seen_at"]["fake-model-a-high"] == t0
+    assert rec["model_names_seen_at"]["fake-model-a-low"] == t0
+    assert rec["model_names_seen_at"]["fake-model-a"] == t1
+
+    union = dict(acp_mux._fleet_model_union(t1))
+    assert union == {
+        "fake-model-a": "Fake Model A",
+        "fake-model-a-high": "Fake Model A (High)",
+        "fake-model-a-low": "Fake Model A (Low)",
+    }
+
+    # Widening restores the flapped legacy tier rows to models.availableModels.
+    flapped_payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+            "sessionId": "s-2",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-a",
+                    "options": [{"value": "fake-model-a", "name": "Fake Model A"}],
+                }
+            ],
+            "models": {"currentModelId": "", "availableModels": []},
+        },
+    }
+    rewritten = acp_mux._rewrite_session_new_models(flapped_payload, t1)
+    assert rewritten is not None
+    widened = json.loads(rewritten)["result"]
+    assert [m["modelId"] for m in widened["models"]["availableModels"]] == [
+        "fake-model-a-high",
+        "fake-model-a-low",
+    ]
+    assert [o["value"] for o in widened["configOptions"][0]["options"]] == [
+        "fake-model-a"
+    ]
+
+
+def test_fleet_union_excludes_stale_and_untracked_sidecar_entries(env):
+    # Regression invariant 2: ghost prevention for expired or missing sidecar entries.
+    now = 1_000_000.0
+    home = str(env / "lane")
+    state_path = Path(acp_mux.STATE_PATH)
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("lane", home): {
+                        "models": ["fake-model-live"],
+                        "model_names": {
+                            "fake-model-live": "Live Model",
+                            "fake-model-stale-sidecar": "Stale Ghost",
+                            "fake-model-pre-migration": "Pre-Migration Ghost",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-live": now - 10.0,
+                            "fake-model-stale-sidecar": (
+                                now - acp_mux.MODEL_CAPABILITY_STALE_SECONDS - 1.0
+                            ),
+                        },
+                        "models_observed_at": now - 10.0,
+                    }
+                },
+                "affinities": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    union = dict(acp_mux._fleet_model_union(now))
+    assert union == {"fake-model-live": "Live Model"}
+
+    # Subsequent recording prunes expired sidecar entries and orphaned ghost metadata.
+    acp_mux._record_account_models(
+        home,
+        "lane",
+        ["fake-model-live"],
+        names={"fake-model-live": "Live Model"},
+        config_models=["fake-model-live"],
+        now=now,
+    )
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    rec = persisted["accounts"][_health_key("lane", home)]
+    assert set(rec["model_names_seen_at"]) == {"fake-model-live"}
+    assert set(rec["model_names"]) == {"fake-model-live"}
+
+
+def test_routing_ignores_union_and_eviction_clears_sidecar(env):
+    # Regression invariant 3: routing/pre-filter never consumes union or sidecar;
+    # eviction removes target from models, model_names, and model_names_seen_at.
+    now = 1_000_000.0
+    homes = {"a": str(env / "a"), "b": str(env / "b")}
+    _registry(
+        env,
+        [
+            {"home": homes["a"], "label": "a", "priority": 0},
+            {"home": homes["b"], "label": "b", "priority": 0},
+        ],
+    )
+    state_path = Path(acp_mux.STATE_PATH)
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("a", homes["a"]): {
+                        "models": ["fake-model-base"],
+                        "model_surfaces": {
+                            "config": ["fake-model-base"],
+                            "legacy": [],
+                        },
+                        "model_names": {
+                            "fake-model-base": "Base",
+                            "fake-model-tier": "Tier",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-base": now - 10.0,
+                            "fake-model-tier": now - 50.0,
+                        },
+                        "model_origins": {
+                            "fake-model-base": ["config"],
+                            "fake-model-tier": ["legacy"],
+                        },
+                        "models_observed_at": now - 10.0,
+                    },
+                    _health_key("b", homes["b"]): {
+                        "models": ["fake-model-base", "fake-model-tier"],
+                        "model_surfaces": {
+                            "config": ["fake-model-base"],
+                            "legacy": ["fake-model-tier"],
+                        },
+                        "model_names": {
+                            "fake-model-base": "Base",
+                            "fake-model-tier": "Tier",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-base": now - 10.0,
+                            "fake-model-tier": now - 10.0,
+                        },
+                        "model_origins": {
+                            "fake-model-base": ["config"],
+                            "fake-model-tier": ["legacy"],
+                        },
+                        "models_observed_at": now - 10.0,
+                    },
+                },
+                "affinities": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Lane a has fake-model-tier only in model_names_seen_at -> routing skips a, picks b.
+    _, label, _ = acp_mux._pick_account(now=now, model="fake-model-tier")
+    assert label == "b"
+
+    # Evicting fake-model-tier from b removes it from models, model_names, and sidecar.
+    assert acp_mux._evict_account_model(
+        homes["b"], "b", "fake-model-tier", now=now + 1.0
+    )
+    persisted = json.loads(state_path.read_text(encoding="utf-8"))
+    rec_b = persisted["accounts"][_health_key("b", homes["b"])]
+    assert "fake-model-tier" not in rec_b["models"]
+    assert "fake-model-tier" not in rec_b.get("model_names", {})
+    assert "fake-model-tier" not in rec_b.get("model_names_seen_at", {})
+    assert "fake-model-tier" not in rec_b.get("model_surfaces", {}).get("legacy", [])
+    assert "fake-model-tier" not in rec_b.get("model_origins", {})
+    assert "fake-model-tier" in rec_b["excluded_models"]
+
+    # Now neither lane has fake-model-tier in models (only a's sidecar) -> model-probe
+    # picks the lane without excluded_models (a), proving sidecar does not satisfy cap_info.
+    _, probe_label, probe_reason = acp_mux._pick_account(
+        now=now + 2.0, model="fake-model-tier"
+    )
+    assert probe_label == "a"
+    assert probe_reason == "model-probe"
+
+
+def test_fleet_union_skips_excluded_sidecar_only_ids(env):
+    # Regression invariant 4: excluded_models skips sidecar-only ids too.
+    now = 1_000_000.0
+    home = str(env / "lane")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("lane", home): {
+                        "models": ["fake-model-kept"],
+                        "model_names": {
+                            "fake-model-kept": "Kept",
+                            "fake-model-sidecar-excluded": "Excluded",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-kept": now - 10.0,
+                            "fake-model-sidecar-excluded": now - 10.0,
+                        },
+                        "excluded_models": ["fake-model-sidecar-excluded"],
+                        "models_observed_at": now - 10.0,
+                    }
+                },
+                "affinities": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    union = dict(acp_mux._fleet_model_union(now))
+    assert union == {"fake-model-kept": "Kept"}
+
+
+def test_fleet_union_ignores_sidecar_on_cooldown_or_stale_lanes(env):
+    # Regression invariant 5: cooldown or stale lanes contribute neither models nor sidecar.
+    now = 1_000_000.0
+    cooling = str(env / "cooling")
+    stale = str(env / "stale")
+    Path(acp_mux.STATE_PATH).write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "cursor": {},
+                "accounts": {
+                    _health_key("cooling", cooling): {
+                        "models": ["fake-model-cool-active"],
+                        "model_names": {
+                            "fake-model-cool-active": "Cool Active",
+                            "fake-model-cool-sidecar": "Cool Sidecar",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-cool-active": now - 5.0,
+                            "fake-model-cool-sidecar": now - 5.0,
+                        },
+                        "models_observed_at": now - 5.0,
+                        "cooldown_until": now + 300.0,
+                    },
+                    _health_key("stale", stale): {
+                        "models": ["fake-model-stale-active"],
+                        "model_names": {
+                            "fake-model-stale-active": "Stale Active",
+                            "fake-model-stale-sidecar": "Stale Sidecar",
+                        },
+                        "model_names_seen_at": {
+                            "fake-model-stale-active": now - 5.0,
+                            "fake-model-stale-sidecar": now - 5.0,
+                        },
+                        "models_observed_at": (
+                            now - acp_mux.MODEL_CAPABILITY_STALE_SECONDS - 1.0
+                        ),
+                    },
+                },
+                "affinities": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert acp_mux._fleet_model_union(now) == []
+
+
+def test_fleet_union_retains_nameless_models_across_flap(env):
+    # Regression invariant 6: unnamed ids are tracked in model_names_seen_at and
+    # appended as id-only rows after a flap.
+    t0 = 1_000_000.0
+    home = str(env / "lane")
+    surfaces_initial = acp_mux._extract_session_model_surfaces(
+        {
+            "sessionId": "s-1",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-base",
+                    "options": [{"value": "fake-model-base", "name": "Base"}],
+                }
+            ],
+            "models": {
+                "currentModelId": "fake-model-nameless",
+                "availableModels": [{"modelId": "fake-model-nameless"}],
+            },
+        }
+    )
+    assert surfaces_initial is not None
+    acp_mux._record_extracted_surfaces(home, "lane", surfaces_initial, now=t0)
+
+    state = json.loads(Path(acp_mux.STATE_PATH).read_text(encoding="utf-8"))
+    rec = state["accounts"][_health_key("lane", home)]
+    assert "fake-model-nameless" in rec["model_names_seen_at"]
+    assert "fake-model-nameless" not in rec.get("model_names", {})
+
+    # Re-observe after flap dropping the unnamed model from models.
+    t1 = t0 + 30.0
+    surfaces_flapped = acp_mux._extract_session_model_surfaces(
+        {
+            "sessionId": "s-2",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": "fake-model-base",
+                    "options": [{"value": "fake-model-base", "name": "Base"}],
+                }
+            ],
+            "models": {"currentModelId": "", "availableModels": []},
+        }
+    )
+    assert surfaces_flapped is not None
+    acp_mux._record_extracted_surfaces(home, "lane", surfaces_flapped, now=t1)
+
+    union = dict(acp_mux._fleet_model_union(t1))
+    assert union == {"fake-model-base": "Base", "fake-model-nameless": ""}
+
+    rewritten = acp_mux._rewrite_session_new_models(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "s-2",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": "fake-model-base",
+                        "options": [{"value": "fake-model-base", "name": "Base"}],
+                    }
+                ],
+                "models": {"currentModelId": "", "availableModels": []},
+            },
+        },
+        t1,
+    )
+    assert rewritten is not None
+    available = json.loads(rewritten)["result"]["models"]["availableModels"]
+    assert available == [{"modelId": "fake-model-nameless"}]
+
+
+@pytest.mark.parametrize(
+    "entry_script",
+    ["acp_mux.py", "antigravity-acp-mux.py"],
+)
+def test_partial_config_surface_updates_do_not_wipe_legacy_models(
+    tmp_path, entry_script
+):
+    # Regression invariant 7: configOptions-only session/set_config_option response
+    # and config_option_update notification do not strip legacy tier ids.
+    lane = tmp_path / "lane"
+    lane.mkdir()
+    fake = tmp_path / "fake_acp_partial.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "CFG_BASE = [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-b',\n"
+        "             'options': [{'value': 'fake-model-b', 'name': 'Fake B'}]}]\n"
+        "CFG_UPDATED = [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-b',\n"
+        "                'options': [{'value': 'fake-model-b', 'name': 'Fake B'},\n"
+        "                            {'value': 'fake-model-c', 'name': 'Fake C'}]}]\n"
+        "LEGACY = [{'modelId': 'fake-model-b-high', 'name': 'Fake B (High)'},\n"
+        "          {'modelId': 'fake-model-b-low', 'name': 'Fake B (Low)'}]\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'sessionId': 's-1', 'configOptions': CFG_BASE,\n"
+        "            'models': {'currentModelId': 'fake-model-b-high', 'availableModels': LEGACY},\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/set_config_option':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {\n"
+        "            'configOptions': CFG_BASE,\n"
+        "        }}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {\n"
+        "            'sessionUpdate': 'config_option_update', 'configOptions': CFG_UPDATED,\n"
+        "        }}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps({"accounts": [{"home": str(lane), "label": "lane", "priority": 0}]})
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(tmp_path / "mux.log"),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+        }
+    )
+
+    # Phase 1: session/new + session/set_config_option (configOptions-only response).
+    req1 = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": "s-1",
+                        "configId": "model",
+                        "value": "fake-model-b",
+                    },
+                }
+            ),
+            "",
+        ]
+    )
+    res1 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / entry_script)],
+        input=req1,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr
+    persisted1 = json.loads(state.read_text(encoding="utf-8"))
+    rec1 = persisted1["accounts"][_health_key("lane", lane)]
+    assert set(rec1["models"]) == {
+        "fake-model-b",
+        "fake-model-b-high",
+        "fake-model-b-low",
+    }
+
+    # Phase 2: session/prompt emits config_option_update notification (configOptions-only).
+    req2 = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/prompt"}),
+            "",
+        ]
+    )
+    res2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / entry_script)],
+        input=req2,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr
+    persisted2 = json.loads(state.read_text(encoding="utf-8"))
+    rec2 = persisted2["accounts"][_health_key("lane", lane)]
+    assert set(rec2["models"]) == {
+        "fake-model-b",
+        "fake-model-c",
+        "fake-model-b-high",
+        "fake-model-b-low",
+    }
+
+    old_registry, old_state = acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH
+    try:
+        acp_mux.REGISTRY_PATH = str(registry)
+        acp_mux.STATE_PATH = str(state)
+        union = dict(acp_mux._fleet_model_union(time.time()))
+        assert {"fake-model-b-high", "fake-model-b-low", "fake-model-c"} <= set(union)
+        _, picked, _ = acp_mux._pick_account(
+            now=time.time(), model="fake-model-b-high"
+        )
+        assert picked == "lane"
+    finally:
+        acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
+
+
+@pytest.mark.parametrize(
+    "entry_script",
+    ["acp_mux.py", "antigravity-acp-mux.py"],
+)
+def test_widening_preserves_rpc_axis_for_both_client_engines(
+    tmp_path, monkeypatch, entry_script
+):
+    # Regression invariant 8: widened legacy composite tier ids stay out of
+    # configOptions and resolve to session/set_model in both client engines.
+    lane_a = tmp_path / "lane-a"
+    lane_b = tmp_path / "lane-b"
+    lane_a.mkdir()
+    lane_b.mkdir()
+    fake = tmp_path / "fake_acp_axis.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "is_b = os.environ.get('HOME', '').endswith('lane-b')\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    rid = req.get('id')\n"
+        "    method = req.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        if is_b:\n"
+        "            result = {\n"
+        "                'sessionId': 's-b',\n"
+        "                'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-b',\n"
+        "                                   'options': [{'value': 'fake-model-b', 'name': 'Fake Model B'}]}],\n"
+        "                'models': {'currentModelId': 'fake-model-b-high', 'availableModels': [\n"
+        "                    {'modelId': 'fake-model-b-high', 'name': 'Fake Model B (High)'},\n"
+        "                    {'modelId': 'fake-model-b-low', 'name': 'Fake Model B (Low)'},\n"
+        "                ]},\n"
+        "            }\n"
+        "        else:\n"
+        "            result = {\n"
+        "                'sessionId': 's-a',\n"
+        "                'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'fake-model-a',\n"
+        "                                   'options': [{'value': 'fake-model-a', 'name': 'Fake Model A'}]}],\n"
+        "                'models': {'currentModelId': 'fake-model-a-high', 'availableModels': [\n"
+        "                    {'modelId': 'fake-model-a-high', 'name': 'Fake Model A (High)'},\n"
+        "                ]},\n"
+        "            }\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': result}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    registry = tmp_path / "accounts.json"
+    state = tmp_path / "state.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(lane_b), "label": "lane-b", "priority": 0},
+                    {"home": str(lane_a), "label": "lane-a", "priority": 1},
+                ]
+            }
+        )
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "ACP_MUX_ACCOUNTS": str(registry),
+            "ACP_MUX_STATE": str(state),
+            "ACP_MUX_LOG": str(tmp_path / "mux.log"),
+            "ACP_MUX_PAR": str(fake),
+            "ACP_MUX_HOME": str(tmp_path),
+            "HOME": str(tmp_path),
+            "HERMES_REAL_HOME": str(tmp_path),
+            "HERMES_HOME": str(tmp_path / ".hermes"),
+        }
+    )
+
+    session_req = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new"}),
+            "",
+        ]
+    )
+
+    # Run 1 binds lane-b (priority 0) and records its config vs legacy origins.
+    res_b = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / entry_script)],
+        input=session_req,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res_b.returncode == 0, res_b.stderr
+
+    # Promote lane-a to priority 0 so Run 2 binds lane-a while lane-b stays healthy.
+    registry.write_text(
+        json.dumps(
+            {
+                "accounts": [
+                    {"home": str(lane_a), "label": "lane-a", "priority": 0},
+                    {"home": str(lane_b), "label": "lane-b", "priority": 1},
+                ]
+            }
+        )
+    )
+    res_a = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / entry_script)],
+        input=session_req,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+        check=False,
+    )
+    assert res_a.returncode == 0, res_a.stderr
+
+    session_result = _session_new_response(res_a.stdout)["result"]
+    config_values = [
+        opt["value"]
+        for opt in session_result["configOptions"][0]["options"]
+    ]
+    legacy_ids = [
+        row["modelId"]
+        for row in session_result["models"]["availableModels"]
+    ]
+    assert config_values == ["fake-model-a", "fake-model-b"]
+    assert "fake-model-b-high" not in config_values
+    assert "fake-model-b-low" not in config_values
+    assert legacy_ids == [
+        "fake-model-a-high",
+        "fake-model-b-high",
+        "fake-model-b-low",
+    ]
+    assert "fake-model-b" not in legacy_ids
+
+    # Verify Replay client._model_selection_request routing on the widened surface.
+    import types
+
+    class _FakeProviderProfile:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    providers = types.ModuleType("providers")
+    providers.register_provider = lambda _p: None
+    providers_base = types.ModuleType("providers.base")
+    providers_base.ProviderProfile = _FakeProviderProfile
+    monkeypatch.setitem(sys.modules, "providers", providers)
+    monkeypatch.setitem(sys.modules, "providers.base", providers_base)
+    file_safety = types.ModuleType("agent.file_safety")
+    file_safety.get_nt_namespace_error = lambda path, verb=None: None
+    file_safety.get_read_block_error = lambda path: None
+    monkeypatch.setitem(sys.modules, "agent.file_safety", file_safety)
+    redact = types.ModuleType("agent.redact")
+    redact.redact_sensitive_text = lambda text, force=True: text
+    monkeypatch.setitem(sys.modules, "agent.redact", redact)
+
+    plugin_dir = ROOT / "hermes-plugin" / "antigravity-acp"
+    pkg_name = "antigravity_acp_axis_test"
+    for name in list(sys.modules):
+        if name == pkg_name or name.startswith(pkg_name + "."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    pkg_spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        plugin_dir / "__init__.py",
+        submodule_search_locations=[str(plugin_dir)],
+    )
+    assert pkg_spec is not None and pkg_spec.loader is not None
+    pkg_mod = importlib.util.module_from_spec(pkg_spec)
+    monkeypatch.setitem(sys.modules, pkg_name, pkg_mod)
+    pkg_spec.loader.exec_module(pkg_mod)
+    replay_client = importlib.import_module(pkg_name + ".client")
+    parked_session = importlib.import_module(pkg_name + ".parked.session")
+
+    assert replay_client._model_selection_request(session_result, "fake-model-b-low") == (
+        "session/set_model",
+        {"sessionId": "s-a", "modelId": "fake-model-b-low"},
+    )
+    assert replay_client._model_selection_request(session_result, "fake-model-b") == (
+        "session/set_config_option",
+        {"sessionId": "s-a", "configId": "model", "value": "fake-model-b"},
+    )
+
+    # Verify Parked-MCP parked.session._set_model routing on the widened surface.
+    sent: list[tuple[str, dict]] = []
+
+    class _FakeConn:
+        def request(self, method: str, params: dict, timeout: float = 30.0) -> dict:
+            sent.append((method, params))
+            return {}
+
+    parked_session._set_model(_FakeConn(), "s-a", session_result, "fake-model-b-low")
+    parked_session._set_model(_FakeConn(), "s-a", session_result, "fake-model-b")
+    assert sent == [
+        ("session/set_model", {"sessionId": "s-a", "modelId": "fake-model-b-low"}),
+        (
+            "session/set_config_option",
+            {"sessionId": "s-a", "configId": "model", "value": "fake-model-b"},
+        ),
+    ]

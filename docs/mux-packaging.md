@@ -74,10 +74,13 @@ capability cache stored inside `acp-mux-state.json` (`models` and
 `models_observed_at`, plus short-lived `excluded_models` on cold lanes):
 
 - **Server-authored capability cache**: Capabilities come strictly from
-  the official ACP server's `session/new` / `session/resume` responses and
-  `config_option_update` notifications (`configOptions` model groups and
-  `models.availableModels`), never from hardcoded model IDs in
-  `accounts.json` or mux code.
+  the official ACP server's `session/new` / `session/resume` responses,
+  `session/set_config_option` responses, and `config_option_update`
+  notifications (`configOptions` model groups and `models.availableModels`),
+  never from hardcoded model IDs in `accounts.json` or mux code. Partial
+  `configOptions`-only responses and `config_option_update` notifications
+  update only the `configOptions` surface without wiping cached
+  `models.availableModels` tier IDs from `models`.
 - **Mixed-tier pre-filtering & conservation**: Healthy lanes whose cached
   `models` list excludes `ACP_MUX_MODEL` (or whose `excluded_models`
   records a recent unsupported rejection) are skipped before spawning the
@@ -107,19 +110,30 @@ Vendor model entitlements flap per request and per account (the same
 account can offer different model lists minutes apart), so a picker fed
 by one bound lane flickers. The mux therefore widens the model surfaces
 of each `session/new` response (`configOptions` model options and
-`models.availableModels`) with the fleet capability union: every
-`(id, name)` cached in `model_names`/`models` by any healthy lane whose
-`models_observed_at` is fresher than `MODEL_CAPABILITY_STALE_SECONDS`
-(24h). Lanes in cooldown and per-lane `excluded_models` never
-contribute. Server-authored entries — ids, names, and the current
-selection — are relayed untouched; only missing union members are
-appended, so the bound lane's live catalog always wins.
+`models.availableModels`) with the fleet capability union: every model
+ID in `models` or in the per-ID `model_names_seen_at` sidecar (with
+display names looked up from `model_names`, falling back to ID-only when
+unnamed) on any healthy lane whose `models_observed_at` and per-ID
+`model_names_seen_at` timestamp are within
+`MODEL_CAPABILITY_STALE_SECONDS` (24h). Missing `model_names_seen_at`
+entries (pre-migration state files) fail closed as not fresh. Lanes in
+cooldown, stale lanes, and per-lane `excluded_models` never contribute
+from either `models` or `model_names_seen_at`. Server-authored entries —
+ids, names, and the current selection — are relayed untouched; only
+missing union members are appended, and surface origin (`configOptions`
+vs `models.availableModels`) is preserved so legacy composite tier IDs
+are appended only to `models.availableModels` (keeping client selection
+routed through `session/set_model` rather than
+`session/set_config_option`).
 
 This is the only relayed-message rewrite the mux performs. It changes
 what the picker can OFFER; it never changes routing: selecting a model
-still flows through the `ACP_MUX_MODEL` pre-filter above, and a model no
-lane actually serves anymore fails as model-unsupported, evicting it
-from that lane's cache (and with it, from the union).
+still flows through the `ACP_MUX_MODEL` pre-filter above (which reads
+only `models` and `excluded_models`, never the union or
+`model_names_seen_at`), and a model no lane actually serves anymore
+fails as model-unsupported, evicting it from `models`, `model_names`,
+`model_names_seen_at`, and surface origin metadata (and with it, from
+the union).
 
 ## Status (doctor)
 
