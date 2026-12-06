@@ -110,24 +110,39 @@ def calls(conn):
 
 
 @pytest.mark.parametrize(("model", "thinking", "expected"), [
-    # composite id with an offered sibling: the suffix is swapped, no extra option call
-    ("fake-model-a-medium", "xhigh", [("session/set_model", "fake-model-a-xhigh")]),
+    # an offered effort-qualified id is an explicit choice: Hermes' global effort never swaps its suffix
+    # (live: agent.reasoning_effort=medium served gemini-4-neon-medium for -xhigh requests)
+    ("fake-model-a-xhigh", "medium", [("session/set_model", "fake-model-a-xhigh")]),
+    ("fake-model-a-medium", "xhigh", [("session/set_model", "fake-model-a-medium")]),
     ("fake-model-a-medium", "medium", [("session/set_model", "fake-model-a-medium")]),
-    # no exact sibling: nearest sibling, then thought_level set to the nearest level it offers
-    ("fake-model-b-high", "xhigh", [("session/set_model", "fake-model-b-high"),
-                                    ("session/set_config_option", "high")]),
-    ("fake-model-b-high", "low", [("session/set_model", "fake-model-b-high"),
-                                  ("session/set_config_option", "low")]),
+    ("fake-model-b-high", "xhigh", [("session/set_model", "fake-model-b-high")]),
+    ("fake-model-b-high", "low", [("session/set_model", "fake-model-b-high")]),
+    # composite-looking id the server does not offer: nearest offered sibling by effort
+    ("fake-model-b-low", "medium", [("session/set_model", "fake-model-b-high"),
+                                    ("session/set_config_option", "medium")]),
+    ("fake-model-b-low", "high", [("session/set_model", "fake-model-b-high")]),
+    ("fake-model-a-max", "xhigh", [("session/set_model", "fake-model-a-max"),
+                                   ("session/set_config_option", "high")]),
+    ("fake-model-c-low", "high", [("session/set_model", "fake-model-c-low"),
+                                  ("session/set_config_option", "high")]),
     # not a composite id: the model as requested, then the option
     ("m", "medium", [("session/set_model", "m"), ("session/set_config_option", "medium")]),
     # no effort: the model id alone decides
     ("fake-model-a-high", None, [("session/set_model", "fake-model-a-high")]),
 ])
-def test_thinking_selection(connect, model, thinking, expected):
-    conn = connect({"legacy_models": LEGACY, "config_options": THOUGHT})
-    new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()), model=model, thinking=thinking)
+def test_thinking_selection(connect, model, thinking, expected, caplog):
+    with caplog.at_level("INFO", logger="antigravity_acp_mcp.session"):
+        conn = connect({"legacy_models": LEGACY, "config_options": THOUGHT})
+        session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                              model=model, thinking=thinking)
     got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
     assert got == expected
+    expected_effective = next((v for m, v in expected if m == "session/set_model"), "")
+    assert session.effective_model == expected_effective
+    assert (
+        f"acp-mcp model selection: requested_model={model or '-'} "
+        f"thinking={thinking or '-'} effective_model={expected_effective or '-'}"
+    ) in caplog.text
 
 
 def test_thinking_change_mid_conversation_opens_a_fresh_session(tmp_path):

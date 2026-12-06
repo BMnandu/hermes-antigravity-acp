@@ -199,6 +199,28 @@ def test_legacy_composite_id_reaches_set_model(monkeypatch, tmp_path) -> None:
     ), f"legacy composite id never reached session/set_model: {rows}"
 
 
+def test_replay_offered_composite_id_keeps_suffix_over_reasoning_effort(monkeypatch, tmp_path) -> None:
+    # Consistency contract (issue #148): Replay must honor an offered
+    # effort-qualified model id even when Hermes passes a different global
+    # reasoning_effort; Parked-MCP must match this precedence.
+    record = tmp_path / "selections.jsonl"
+    _, client = _load_client(
+        monkeypatch, args=_fake_server(tmp_path, mode="dual", record_path=record),
+        cwd=str(tmp_path),
+    )
+    reply = client.chat.completions.create(
+        model="fake-model-b-low",
+        reasoning_effort="high",
+        messages=[{"role": "user", "content": "hi"}],
+        timeout=10,
+    )
+    assert reply.choices[0].message.content == "ok-surface"
+    assert reply.model == "fake-model-b-low"
+    rows = _selections(record)
+    set_models = [row["params"].get("modelId") for row in rows if row["method"] == "session/set_model"]
+    assert set_models == ["fake-model-b-low"], rows
+
+
 def test_base_model_selects_through_its_config_group(monkeypatch, tmp_path) -> None:
     record = tmp_path / "selections.jsonl"
     _, client = _load_client(

@@ -204,6 +204,8 @@ def new_session(
                 break
         picked = select_model(conn, session.session_id, result, model or "", thinking)
     session.effective_model = picked or _reported_session_model(result)
+    logger.info("acp-mcp model selection: requested_model=%s thinking=%s effective_model=%s",
+                model or "-", thinking or "-", session.effective_model or "-")
     return session
 
 
@@ -231,12 +233,18 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
                  thinking: str | None = None) -> str:
     """Pick the model, then the thinking level.
 
-    A composite id (``fake-model-a-medium``) carries its level: the requested level swaps the suffix when agy
-    offers siblings (nearest offered level; covers ``xhigh``). Otherwise the ``thought_level`` option is set to
-    the nearest level it offers.
+    An effort-qualified composite id offered in ``availableModels`` is an explicit selection and keeps its own
+    suffix over global ``thinking``. Otherwise a composite-looking id maps to the nearest offered sibling if any,
+    and ``thought_level`` is set to the nearest offered level when the picked id does not match ``thinking``.
     """
     legacy = [str(m.get("modelId")) for m in (new_result.get("models") or {}).get("availableModels") or []
               if isinstance(m, dict)]
+    if model and model.rpartition("-")[2] in THINKING_LEVELS and model in legacy:
+        # An effort-qualified id the server offers is an explicit choice (live: ``gemini-4-neon-xhigh``): it wins over
+        # Hermes' global ``reasoning_effort``, exactly as on the Replay engine. Swapping its suffix silently served
+        # ``-medium`` for every ``-xhigh`` request whenever ``agent.reasoning_effort: medium`` was configured.
+        _set_model(conn, session_id, new_result, model)
+        return model
     picked = _composite(model, thinking, legacy) if model else ""
     if picked:
         _set_model(conn, session_id, new_result, picked)
