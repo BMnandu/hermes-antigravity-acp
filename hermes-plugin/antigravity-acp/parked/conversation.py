@@ -90,6 +90,7 @@ GUARD_TEXT = "already executed; its result is in the conversation above"
 NUDGE_TEXT = ("Your last reply was only {reply!r}, which looks cut off. Reply again with your complete answer to the "
               "user's latest request.")
 GUARD_LOOP_TEXT = "The result of the last step is already in the conversation above; send 'continue' to proceed."
+REPLAY_BUSY_TEXT = "context replay in progress; no tool calls yet"
 _SYS_MSG_RE = re.compile(r"<system-message>\n(.*?)\n</system-message>", re.DOTALL)
 _SYS_MSG_DEDUPE_MIN_CHARS = 200
 _SYS_MSG_OMITTED = "<system-message>(unchanged from earlier in this session)</system-message>"
@@ -500,6 +501,14 @@ def _compact_progress_line(m: dict[str, Any], names: dict[str, Any], cap: int) -
     return out
 
 
+def _replay_text_budget(max_bytes: int) -> int:
+    """The UTF-8 text budget a replay trims against: ``max_bytes`` minus a small margin for any
+    skipped-image header note ``_Images.blocks()`` may prepend. Shared by ``render_replay`` and
+    ``render_replay_prompts`` so a replay is never promised one prompt and then trimmed inside."""
+    target_max = max(0, int(max_bytes))
+    return max(0, target_max - min(96, target_max // 4))
+
+
 def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
                   fence: str | None = None, seen_sys: set[str] | None = None,
                   max_bytes: int = MAX_REPLAY_BYTES, *, out: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -600,13 +609,18 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
             cuts = [c for c in out["cuts"] if 0 < c < len(text)]
             tail = min(out["tail"], len(text))
             points = sorted({0, *cuts, tail, len(text)})
-            pieces, offsets, length = [], {0: 0}, 0
+            pieces, raw_pieces, offsets, length = [], [], {0: 0}, 0
             for a, b in zip(points, points[1:]):
+                raw_pieces.append(text[a:b])
                 piece = imgs._sentinel.sub(lambda m: f"[image #{m.group(1)}]", text[a:b])
                 pieces.append(piece)
                 length += len(piece)
                 offsets[b] = length
-            out.update(text="".join(pieces), cuts=[offsets[c] for c in cuts], tail=offsets[tail])
+            out.update(text="".join(pieces), cuts=[offsets[c] for c in cuts], tail=offsets[tail],
+                       raw_pieces=raw_pieces)
+            # Probe mode: the caller consumes ``out`` and discards this return value, and
+            # ``imgs.blocks()`` must not fire its attach/_sent side effect here.
+            return [{"type": "text", "text": out["text"]}]
         return imgs.blocks(text)
 
     def _render_prog(
@@ -688,10 +702,9 @@ def render_replay(messages: list[dict[str, Any]], imgs: _Images | None = None,
         raw_history = []
         raw_progress = [m for m in msgs if m.get("role") != "system"]
 
-    # Reserve a small margin for any skipped-image header note added by _Images.blocks().
+    # The shared budget reserves a small margin for any skipped-image header note blocks() adds.
     target_max = max(0, int(max_bytes))
-    margin = min(96, target_max // 4)
-    budget = max(0, target_max - margin)
+    budget = _replay_text_budget(target_max)
     probe_text, _ = _render_pass(raw_history, raw_progress, _Images(), sys_texts=system)
     orig_bytes = _utf8_bytes(probe_text)
     if orig_bytes <= budget:
@@ -1016,34 +1029,59 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
     ``render_replay`` (upstream's trimming replay, never an error) and names the reason in a
     warning. Priming replies are discarded unread (no ACK validation) and tool calls are refused
     while a part is in flight; a part failing propagates exactly as a single prompt would.
-    Segmented prompts carry text blocks only: images stay ``[image #n]`` markers without
-    attachments, and a single prompt keeps upstream's blocks.
+    Priming parts carry text blocks only — their ``[image #n]`` markers stay unattached — while
+    the final part is the request itself and attaches its images through ``imgs`` (the session's
+    image sink), so later turns keep numbering past the replay instead of colliding with it.
+    ``imgs`` is that per-replay sink: the probe registers into it, and a fallback re-renders from
+    a reset sink so images the trimming drops leave no stale registrations behind.
     """
     fence = fence or "TOOL-OUTPUT-" + secrets.token_hex(4)
+    imgs = imgs if imgs is not None else _Images()
+    budget = _replay_text_budget(max_bytes)
     probe: dict[str, Any] = {}
-    render_replay(messages, _Images(), fence, None, max_bytes=_UNBOUNDED, out=probe)
+    render_replay(messages, imgs, fence, None, max_bytes=_UNBOUNDED, out=probe)
     text, tail = probe["text"], probe["tail"]
-    if _utf8_bytes(text) <= max_bytes:
+    if _utf8_bytes(text) <= budget:
+        if not seen_sys:
+            # Nothing preceded this replay, so the probe render IS the prompt: build its blocks
+            # straight from the recorded sentinel pieces instead of rendering a second time.
+            if seen_sys is not None:
+                seen_sys.update(_sys_digests(text))
+            return [imgs.blocks("".join(probe["raw_pieces"]))]
         return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
 
     def fallback(reason: str) -> list[list[dict[str, Any]]]:
         logger.warning("acp-mcp segmented replay skipped: %s; falling back to the trimmed replay", reason)
+        # The probe registered the untrimmed replay's images; the trimmed render must price
+        # only the kept ones, so reset the sink before rendering again.
+        imgs.items.clear()
+        imgs._index.clear()
+        imgs._sent = 0
         return [render_replay(messages, imgs, fence, seen_sys, max_bytes)]
 
-    if _utf8_bytes(text[tail:]) > max_bytes:
-        return fallback(f"the final part exceeds the {max_bytes}-byte part budget")
-    cap = max_bytes - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
-    points = sorted({0, *(c for c in probe["cuts"] if c < tail), tail, len(text)})
-    bodies, body, size = [], "", 0
-    for a, b in zip(points, points[1:]):
+    if _utf8_bytes(text[tail:]) > budget:
+        return fallback(f"the final part exceeds the {budget}-byte part budget")
+    cap = budget - _utf8_bytes(_segment_header(MAX_REPLAY_SEGMENTS, MAX_REPLAY_SEGMENTS))
+    points = sorted({0, *probe["cuts"], tail, len(text)})
+    tail_bytes = _utf8_bytes(text[tail:])
+    bodies, body, size, body_piece = [], "", 0, 0
+    final = False
+    for i, (a, b) in enumerate(zip(points, points[1:])):
         unit = text[a:b]
         unit_bytes = _utf8_bytes(unit)
-        limit = max_bytes if a == tail else cap
+        limit = budget if a >= tail else cap
         if unit_bytes > limit:
             return fallback(f"a single message exceeds the {cap}-byte part budget")
-        if body and size + unit_bytes > limit:
+        if a >= tail and not final:
+            # Entering the final region: it stays ONE part — close the priming body first when
+            # the whole final region cannot ride along inside the budget.
+            if body and size + tail_bytes > budget:
+                bodies.append(body)
+                body, size, body_piece = "", 0, i
+            final = True
+        elif not final and body and size + unit_bytes > limit:
             bodies.append(body)
-            body, size = "", 0
+            body, size, body_piece = "", 0, i
         body += unit
         size += unit_bytes
     bodies.append(body)
@@ -1052,8 +1090,12 @@ def render_replay_prompts(messages: list[dict[str, Any]], imgs: _Images | None =
         return fallback(f"{n} parts needed, more than the {MAX_REPLAY_SEGMENTS} allowed")
     if seen_sys is not None:
         seen_sys.update(_sys_digests(text))
-    return [[{"type": "text", "text": (_segment_header(i, n) if i < n else "") + body}]
-            for i, body in enumerate(bodies, 1)]
+    parts = [[{"type": "text", "text": _segment_header(i, n) + body}] for i, body in enumerate(bodies[:-1], 1)]
+    # The final part carries the request: attach its images through the session sink. Sentinels
+    # (never user-typed marker strings) decide placement, and the sink keeps its numbering in
+    # sync, so a later turn continues past the replay's markers instead of restarting at #1.
+    parts.append(imgs.blocks("".join(probe["raw_pieces"][body_piece:])))
+    return parts
 
 
 def render_delta(delta: list[dict[str, Any]], imgs: _Images | None = None,
@@ -1603,7 +1645,7 @@ class Conversation:
                 prompts = render_replay_prompts(messages, self.images, self.fence, self._seen_sys_msgs)
                 self._pending_prompts = prompts[1:]
                 logger.info("acp-mcp open: model=%s thinking=%s images=%d", model or "-", thinking or "-",
-                            sum(1 for b in prompts[0] if b.get("type") == "image"))
+                            sum(1 for part in prompts for b in part if b.get("type") == "image"))
                 self._start_prompt(gen, prompts[0])
         if abort is not None:
             server.retire()
@@ -1680,32 +1722,43 @@ class Conversation:
         if gen != self.gen:
             call.answer("session retired", is_error=True)  # straggler from a retired session (M1)
             return
-        if (call.name, canonical_args(call.arguments)) in self.guard:
-            refusals = 0
-            with self.lock:
-                # Re-check generation under the lock (round-2 review P2):
-                # _retire may have advanced gen and reset the counters
-                # between the fast-path check and this acquisition — a stale
-                # callback must not charge or increment the NEW session.
-                stale = gen != self.gen
-                if not stale:
-                    self.guard_refusals += 1
-                    refusals = self.guard_refusals
-                    # The server GENERATED this call and will see the
-                    # GUARD_TEXT tool result: both occupy the native context
-                    # even though the adapter never hands the call to Hermes.
-                    # Charge them to the turn's output estimate so later
-                    # resumes do not under-count.
-                    self._gen_output_est += (
-                        estimate_tokens(str(call.name or ""))
-                        + estimate_tokens(canonical_args(call.arguments))
-                        + estimate_tokens(GUARD_TEXT)
-                    )
-            if stale:
-                call.answer("session retired", is_error=True)
-                return
-            call.answer(GUARD_TEXT, is_error=True)  # replay guard: never handed to Hermes twice
-            if refusals >= 2:
+        refusal, guard_loop = "", False
+        with self.lock:
+            # Re-check generation under the lock (round-2 review P2):
+            # _retire may have advanced gen and reset the counters
+            # between the fast-path check and this acquisition — a stale
+            # callback must not charge or increment the NEW session.
+            if gen != self.gen:
+                refusal = "session retired"
+            elif self._pending_prompts:
+                # A priming part is in flight. Refuse BEFORE self.guard: a
+                # guarded call issued twice during priming must not end the
+                # replay via guard-loop. The server GENERATED this call and
+                # will see the refusal text: charge both to the turn's output
+                # estimate exactly like the guard refusal below.
+                self._gen_output_est += (
+                    estimate_tokens(str(call.name or ""))
+                    + estimate_tokens(canonical_args(call.arguments))
+                    + estimate_tokens(REPLAY_BUSY_TEXT)
+                )
+                refusal = REPLAY_BUSY_TEXT
+            elif (call.name, canonical_args(call.arguments)) in self.guard:
+                self.guard_refusals += 1
+                # The server GENERATED this call and will see the
+                # GUARD_TEXT tool result: both occupy the native context
+                # even though the adapter never hands the call to Hermes.
+                # Charge them to the turn's output estimate so later
+                # resumes do not under-count.
+                self._gen_output_est += (
+                    estimate_tokens(str(call.name or ""))
+                    + estimate_tokens(canonical_args(call.arguments))
+                    + estimate_tokens(GUARD_TEXT)
+                )
+                refusal = GUARD_TEXT
+                guard_loop = self.guard_refusals >= 2
+        if refusal:
+            call.answer(refusal, is_error=True)
+            if guard_loop:
                 self.events.put((gen, "guard-loop", None))
             return
         self.last_activity = time.monotonic()
@@ -1897,9 +1950,6 @@ class Conversation:
                     payload.answer("session retired", is_error=True)
                 raise ProviderError(f"Antigravity session ended ({retire_reason})")
             if kind == "call":
-                if self._pending_prompts:
-                    payload.answer("context replay in progress; no tool calls yet", is_error=True)
-                    continue
                 calls = [payload] if payload.state == "parked" else []
                 until = time.monotonic() + self.collect_window
                 while (left := until - time.monotonic()) > 0:
@@ -1939,6 +1989,14 @@ class Conversation:
                     if self.gen != gen:
                         continue
                     if self._pending_prompts:
+                        # The part's reply AND its reasoning stay in the server
+                        # context: charge both before the next part's
+                        # _start_prompt resets the turn text (same rule as
+                        # the nudge path below), so segmented replay cannot
+                        # under-estimate session occupancy and delay compaction.
+                        self._gen_output_est += (
+                            estimate_tokens("".join(self.text)) + estimate_tokens("".join(self.reasoning))
+                        )
                         nxt = self._pending_prompts.pop(0)
                         logger.info("acp-mcp: sending next replay part (%d pending)", len(self._pending_prompts))
                         self._start_prompt(gen, nxt)
